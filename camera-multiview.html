@@ -1,0 +1,1152 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Camera multiview</title>
+<style>
+  :root {
+    --bg: #0a0c0f;
+    --panel: #13171c;
+    --line: #262d36;
+    --text: #e7eaee;
+    --dim: #8b95a3;
+    --live: #3ddc97;
+    --wait: #ffb020;
+    --bad: #ff5a5a;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px 14px;
+    padding: 8px 12px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--line);
+  }
+  h1 {
+    margin: 0;
+    font-size: 13px;
+    font-weight: 650;
+    letter-spacing: .12em;
+    text-transform: uppercase;
+  }
+  #counts { color: var(--dim); font-variant-numeric: tabular-nums; }
+  #status { color: var(--live); font-size: 13px; }
+  .spacer { flex: 1; }
+  #clock {
+    font: 600 15px ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: .04em;
+  }
+  button {
+    font: inherit;
+    color: var(--text);
+    background: #1c222a;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 6px 12px;
+    cursor: pointer;
+  }
+  button:hover { border-color: #46515f; }
+  button:disabled { opacity: .55; cursor: default; }
+  button:focus-visible, input:focus-visible, select:focus-visible {
+    outline: 2px solid var(--live);
+    outline-offset: 1px;
+  }
+  button.primary {
+    background: var(--live);
+    color: #04140c;
+    border-color: transparent;
+    font-weight: 650;
+  }
+  #notice {
+    padding: 8px 12px;
+    background: #2a2110;
+    color: #ffd58a;
+    border-bottom: 1px solid #4a3a16;
+    font-size: 13px;
+  }
+  #stage {
+    flex: 1;
+    min-height: 0;
+    padding: 6px;
+    overflow: auto;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  #grid { display: grid; gap: 4px; justify-content: center; align-content: center; }
+  .tile {
+    position: relative;
+    aspect-ratio: 16 / 9;
+    background: #000;
+    border: 1px solid var(--line);
+    overflow: hidden;
+  }
+  .tile[hidden] { display: none; }
+  .media { position: absolute; inset: 0; }
+  .media video, .media img, .media iframe {
+    display: block;
+    width: 100%;
+    height: 100%;
+    border: 0;
+    object-fit: contain;
+    background: #000;
+  }
+  .tile:not(.is-live) .media { visibility: hidden; }
+  .msg {
+    position: absolute;
+    inset: 0 0 26px 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    padding: 10px 14px;
+    text-align: center;
+    color: var(--dim);
+    font-size: 12.5px;
+    overflow: hidden;
+  }
+  .tile.is-live .msg { display: none; }
+  .tile.is-login { border-style: dashed; border-color: #4a3a16; }
+  .tile.is-login .msg { color: var(--text); }
+  .umd {
+    position: absolute;
+    left: 0; right: 0; bottom: 0;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-height: 26px;
+    padding: 4px 8px;
+    background: linear-gradient(transparent, rgba(0, 0, 0, .88) 45%);
+    font-size: 12px;
+    pointer-events: none;
+  }
+  .dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--wait); }
+  .is-live .dot { background: var(--live); }
+  .is-error .dot { background: var(--bad); }
+  .name { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
+  .name.can-edit { pointer-events: auto; cursor: text; }
+  .meta {
+    flex: none;
+    color: var(--dim);
+    font: 11px ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  }
+  .umd button {
+    pointer-events: auto;
+    flex: none;
+    padding: 0 6px;
+    line-height: 18px;
+    font-size: 14px;
+    background: rgba(255, 255, 255, .08);
+    border-color: transparent;
+  }
+  #empty { max-width: 46ch; text-align: center; color: var(--dim); }
+  #empty h2 { color: var(--text); font-size: 17px; margin: 0 0 6px; }
+  #empty[hidden], #notice[hidden] { display: none; }
+  dialog {
+    width: min(520px, calc(100vw - 32px));
+    padding: 18px;
+    color: var(--text);
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+  }
+  dialog::backdrop { background: rgba(0, 0, 0, .6); }
+  dialog h2 { margin: 0 0 12px; font-size: 16px; }
+  label { display: block; margin-bottom: 10px; font-size: 12px; color: var(--dim); }
+  input, select {
+    display: block;
+    width: 100%;
+    margin-top: 4px;
+    padding: 8px 10px;
+    font: inherit;
+    color: var(--text);
+    background: #0d1014;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+  }
+  input.rename { margin: 0; padding: 1px 4px; font-size: 12px; font-weight: 600; }
+  label.check { display: flex; align-items: center; gap: 8px; margin: 0 0 14px; font-size: 13px; color: var(--text); }
+  label.check input { width: auto; margin: 0; }
+  .hint { margin: 2px 0 14px; font-size: 12px; color: var(--dim); }
+  .error { min-height: 1.4em; margin: 0 0 12px; font-size: 12.5px; color: #ffd58a; }
+  .row { display: flex; justify-content: flex-end; gap: 8px; }
+  #scan-list { margin: 0 0 14px; max-height: 50vh; overflow: auto; }
+  .src {
+    display: grid;
+    grid-template-columns: 54px 1fr auto;
+    gap: 2px 10px;
+    align-items: center;
+    padding: 9px 0;
+    border-top: 1px solid var(--line);
+  }
+  .badge {
+    grid-row: span 2;
+    justify-self: start;
+    padding: 2px 6px;
+    border-radius: 4px;
+    background: #222a33;
+    color: var(--dim);
+    font: 600 10px ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    letter-spacing: .06em;
+  }
+  .badge.k-login { color: var(--wait); }
+  .badge.k-ndi { color: var(--live); }
+  .src b { font-weight: 600; overflow-wrap: anywhere; }
+  .src.off b { color: var(--dim); }
+  .src button { grid-row: span 2; }
+  .src small {
+    grid-column: 2;
+    color: var(--dim);
+    overflow-wrap: anywhere;
+    font: 11px ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Multiview</h1>
+  <span id="counts"></span>
+  <span id="status" role="status"></span>
+  <span class="spacer"></span>
+  <span id="clock"></span>
+  <button id="find" title="Everything that was found, and what is hidden">Sources</button>
+  <button id="add" title="Add a stream by typing its address">Add by address</button>
+  <button id="full" title="Fullscreen (F)">Fullscreen</button>
+</header>
+<div id="notice" hidden></div>
+<main id="stage">
+  <div id="empty" hidden>
+    <h2>No cameras yet</h2>
+    <p id="empty-text">Cameras plugged into this computer appear here once you allow camera access.</p>
+  </div>
+  <div id="grid"></div>
+</main>
+
+<dialog id="dlg">
+  <form method="dialog" id="form">
+    <h2>Add by address</h2>
+    <label>Name
+      <input id="f-name" placeholder="CAM 3, Stage left" autocomplete="off">
+    </label>
+    <label>Address
+      <input id="f-url" placeholder="http://192.168.1.50/video.mjpg" autocomplete="off" required>
+    </label>
+    <label>Type
+      <select id="f-type">
+        <option value="auto">Auto detect</option>
+        <option value="mjpeg">MJPEG or image stream</option>
+        <option value="snapshot">Snapshot, refreshed every second</option>
+        <option value="hls">HLS (.m3u8)</option>
+        <option value="whep">WebRTC (WHEP)</option>
+        <option value="video">Video stream (MP4, WebM)</option>
+        <option value="page">Web page (camera's own viewer)</option>
+      </select>
+    </label>
+    <p class="hint" id="f-hint"></p>
+    <div class="row">
+      <button type="button" id="f-cancel">Cancel</button>
+      <button type="submit" class="primary">Add</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="scan">
+  <h2>Sources</h2>
+  <p class="hint" id="scan-status"></p>
+  <div id="scan-list"></div>
+  <label class="check" id="auto-row" hidden>
+    <input type="checkbox" id="auto">
+    Start Multiview when I log in, and add it to my apps menu
+  </label>
+  <div class="row">
+    <button type="button" id="scan-again">Scan again</button>
+    <button type="button" id="scan-close" class="primary">Close</button>
+  </div>
+</dialog>
+
+<dialog id="login">
+  <form id="l-form">
+    <h2 id="l-title">Sign in</h2>
+    <p class="hint" id="l-where"></p>
+    <label>Username
+      <input id="l-user" autocomplete="off" autocapitalize="none" spellcheck="false" required>
+    </label>
+    <label>Password
+      <input id="l-pass" type="password" autocomplete="off">
+    </label>
+    <p class="hint">Use the login you set on the camera or recorder itself. It is saved on this computer only, so you are asked once.</p>
+    <p class="error" id="l-error" role="alert"></p>
+    <div class="row">
+      <button type="button" id="l-cancel">Cancel</button>
+      <button type="submit" class="primary" id="l-go">Sign in</button>
+    </div>
+  </form>
+</dialog>
+
+<script>
+(() => {
+  'use strict';
+  const $ = s => document.querySelector(s);
+  const grid = $('#grid'), stage = $('#stage'), empty = $('#empty'), notice = $('#notice'), statusEl = $('#status');
+  const KEY = 'camera-multiview.sources';
+  const HLS_URL = 'https://cdn.jsdelivr.net/npm/hls.js@1.5.13/dist/hls.min.js';
+  const RANK = { local: 0, net: 1, device: 2 };
+  const tiles = [];
+  let solo = null;
+  /* The helper (multiview.py) finds network cameras, keeps the source list and converts RTSP and NDI. */
+  let helper = null, streamCount = 0;
+  let state = { sources: [], devices: [], subnets: [] };
+
+  /* ---------- messages ---------- */
+  const notes = {};
+  function say(key, text) {
+    notes[key] = text;
+    const all = Object.values(notes).filter(Boolean);
+    notice.textContent = all.join(' ');
+    notice.hidden = !all.length;
+    layout();
+  }
+  let statusTimer;
+  function status(text, hold) {
+    statusEl.textContent = text || '';
+    clearTimeout(statusTimer);
+    if (text && !hold) statusTimer = setTimeout(() => { statusEl.textContent = ''; }, 8000);
+  }
+
+  /* ---------- tiles ---------- */
+  function addTile({ id, name, kind }) {
+    const el = document.createElement('div');
+    el.className = 'tile is-wait';
+    const media = document.createElement('div'); media.className = 'media';
+    const msg = document.createElement('div'); msg.className = 'msg'; msg.textContent = 'Connecting';
+    const umd = document.createElement('div'); umd.className = 'umd';
+    const dot = document.createElement('span'); dot.className = 'dot';
+    const nm = document.createElement('span'); nm.className = 'name'; nm.textContent = name; nm.title = name;
+    const meta = document.createElement('span'); meta.className = 'meta';
+    umd.append(dot, nm, meta);
+    el.append(media, msg, umd);
+
+    const t = {
+      id, name, kind, el, media, umd, msg, nameEl: nm, gen: 0, timer: null, cleanup: [], isLive: () => false,
+      set(state, text) {
+        el.className = 'tile is-' + state;
+        if (text != null) msg.textContent = text;
+      },
+      setName(text) { this.name = text; nm.textContent = text; nm.title = text; },
+      live(info) { this.set('live'); meta.textContent = info || ''; },
+      clear() {
+        this.gen++;
+        clearTimeout(this.timer);
+        this.cleanup.splice(0).forEach(f => { try { f(); } catch {} });
+        media.replaceChildren();
+        meta.textContent = '';
+        this.isLive = () => false;
+      }
+    };
+
+    const next = tiles.find(x => RANK[x.kind] > RANK[kind]);
+    grid.insertBefore(el, next ? next.el : null);
+    tiles.splice(next ? tiles.indexOf(next) : tiles.length, 0, t);
+    el.addEventListener('dblclick', () => { solo = solo === t ? null : t; layout(); });
+    layout();
+    return t;
+  }
+
+  function removeTile(t) {
+    t.clear();
+    t.el.remove();
+    const i = tiles.indexOf(t);
+    if (i >= 0) tiles.splice(i, 1);
+    if (solo === t) solo = null;
+    layout();
+  }
+
+  function closeButton(t, label, onClick) {
+    const x = document.createElement('button');
+    x.type = 'button';
+    x.textContent = '\u00d7';
+    x.title = label;
+    x.setAttribute('aria-label', label + ': ' + t.name);
+    x.addEventListener('click', e => { e.stopPropagation(); onClick(); });
+    x.addEventListener('dblclick', e => e.stopPropagation());
+    t.umd.appendChild(x);
+  }
+
+  function layout() {
+    const shown = tiles.filter(t => !solo || t === solo);
+    tiles.forEach(t => { t.el.hidden = !!solo && t !== solo; });
+    tiles.forEach(t => { if (t.src && t.src.kind === 'ndi' && t.full !== undefined && t.full !== (solo === t)) mountNet(t); });
+    const count = kind => tiles.filter(t => t.kind === kind).length;
+    const waiting = count('device');
+    $('#counts').textContent = count('local') + ' local \u00b7 ' + count('net') + ' network'
+      + (waiting ? ' \u00b7 ' + waiting + (waiting === 1 ? ' needs a login' : ' need a login') : '');
+    const n = shown.length;
+    empty.hidden = n > 0;
+    grid.hidden = n === 0;
+    if (!n) return;
+    const gap = 4, W = stage.clientWidth - 12, H = stage.clientHeight - 12;
+    let best = { w: 0, c: 1 };
+    for (let c = 1; c <= n; c++) {
+      const r = Math.ceil(n / c);
+      const w = Math.min((W - gap * (c - 1)) / c, ((H - gap * (r - 1)) / r) * 16 / 9);
+      if (w > best.w) best = { w, c };
+    }
+    if (best.w < 150) {
+      best.c = Math.max(1, Math.floor(W / 154));
+      best.w = (W - gap * (best.c - 1)) / best.c;
+    }
+    grid.style.gridTemplateColumns = 'repeat(' + best.c + ', ' + Math.floor(best.w) + 'px)';
+  }
+
+  function mkVideo(t) {
+    const v = document.createElement('video');
+    v.autoplay = true; v.muted = true; v.playsInline = true;
+    const size = () => { if (v.videoWidth) t.live(v.videoWidth + '\u00d7' + v.videoHeight); };
+    v.addEventListener('loadedmetadata', size);
+    v.addEventListener('resize', size);
+    t.media.appendChild(v);
+    return v;
+  }
+
+  /* ---------- cameras and capture devices plugged into this computer ---------- */
+  function explain(e) {
+    switch (e && e.name) {
+      case 'NotAllowedError':
+      case 'SecurityError': return 'Camera access was not allowed for this device.';
+      case 'NotFoundError':
+      case 'OverconstrainedError': return 'This device is no longer available.';
+      case 'NotReadableError':
+      case 'AbortError': return 'Could not open. Another app may be using this device, or the USB port is out of bandwidth.';
+      default: return (e && e.message) || 'Could not open this device.';
+    }
+  }
+
+  async function openCam(deviceId) {
+    const sizes = [
+      { width: { ideal: 1280 }, height: { ideal: 720 } },
+      { width: { ideal: 640 }, height: { ideal: 360 } }
+    ];
+    let err;
+    for (const s of sizes) {
+      try {
+        return await navigator.mediaDevices.getUserMedia({
+          video: Object.assign({ deviceId: { exact: deviceId } }, s), audio: false
+        });
+      } catch (e) {
+        err = e;
+        if (e.name === 'NotAllowedError') break;
+      }
+    }
+    throw err;
+  }
+
+  function showStream(t, stream) {
+    t.clear();
+    const v = mkVideo(t);
+    v.srcObject = stream;
+    const track = stream.getVideoTracks()[0];
+    t.cleanup.push(() => stream.getTracks().forEach(x => x.stop()));
+    t.isLive = () => track.readyState === 'live';
+    const gen = t.gen;
+    track.addEventListener('ended', () => {
+      if (gen === t.gen) t.set('error', 'Signal lost. The device was unplugged or taken by another app.');
+    });
+  }
+
+  let scanning = false;
+  async function scanLocal(force) {
+    if (scanning) return;
+    scanning = true;
+    try {
+      const md = navigator.mediaDevices;
+      if (!md || !md.getUserMedia) {
+        say('cam', 'This browser will not give this page camera access, so cameras plugged into this computer are not shown.');
+        return;
+      }
+      if (force) tiles.filter(t => t.kind === 'local').forEach(removeTile);
+      const list = async () => (await md.enumerateDevices()).filter(d => d.kind === 'videoinput');
+      let devs = await list();
+      let primed = null;
+      if (!devs.length || devs.some(d => !d.label || !d.deviceId)) {
+        try {
+          primed = await md.getUserMedia({ video: true, audio: false });
+        } catch (e) {
+          if (e.name === 'NotAllowedError' || e.name === 'SecurityError') {
+            say('cam', 'Camera access is blocked for this page. Allow it from the address bar, then open Sources and press Scan again.');
+            return;
+          }
+          if (e.name === 'NotFoundError') {
+            tiles.filter(t => t.kind === 'local').forEach(removeTile);
+            say('cam', '');
+            return;
+          }
+        }
+        devs = await list();
+      }
+      say('cam', '');
+      const primedId = primed ? primed.getVideoTracks()[0].getSettings().deviceId : null;
+      let primedUsed = false;
+      const keep = new Set();
+      for (const d of devs) {
+        if (!d.deviceId) continue;
+        const id = 'local:' + d.deviceId;
+        keep.add(id);
+        let t = tiles.find(x => x.id === id);
+        if (t && t.isLive()) continue;
+        if (!t) t = addTile({ id, name: d.label || 'Camera', kind: 'local' });
+        else { t.clear(); t.set('wait', 'Connecting'); }
+        try {
+          let s;
+          if (d.deviceId === primedId && !primedUsed) { s = primed; primedUsed = true; }
+          else s = await openCam(d.deviceId);
+          showStream(t, s);
+        } catch (e) {
+          t.clear();
+          t.set('error', explain(e));
+        }
+      }
+      tiles.filter(t => t.kind === 'local' && !keep.has(t.id)).forEach(removeTile);
+      if (primed && !primedUsed) primed.getTracks().forEach(x => x.stop());
+    } finally {
+      scanning = false;
+    }
+  }
+
+  /* ---------- talking to the helper ---------- */
+  async function call(path, body, ms) {
+    const ctl = new AbortController();
+    const to = setTimeout(() => ctl.abort(), ms || 30000);
+    try {
+      const opts = { signal: ctl.signal, cache: 'no-store' };
+      if (body) {
+        opts.method = 'POST';
+        opts.headers = { 'Content-Type': 'application/json', 'X-Multiview': '1' };
+        opts.body = JSON.stringify(body);
+      }
+      const r = await fetch(path, opts);
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return await r.json();
+    } finally {
+      clearTimeout(to);
+    }
+  }
+  const HELPER_URL = 'http://localhost:8787/';
+  async function findHelper() {
+    if (!/^https?:$/.test(location.protocol)) {
+      /* Opened as a file. If the helper is running, switch to its copy of this page, which can do everything. */
+      const ctl = new AbortController();
+      const to = setTimeout(() => ctl.abort(), 1500);
+      try {
+        await fetch(HELPER_URL + 'api/ping', { mode: 'no-cors', cache: 'no-store', signal: ctl.signal });
+        location.replace(HELPER_URL);
+        await new Promise(() => {});
+      } catch {} finally { clearTimeout(to); }
+      return;
+    }
+    try {
+      const j = await call('api/info', null, 1500);
+      if (j && j.helper) helper = j;
+    } catch {}
+  }
+
+  /* Without the helper the list lives in this browser and only direct-play addresses work. */
+  function localLoad() {
+    try {
+      const v = JSON.parse(localStorage.getItem(KEY) || '[]');
+      return Array.isArray(v) ? v.filter(s => s && typeof s.url === 'string') : [];
+    } catch { return []; }
+  }
+  function localSave(list) {
+    try { localStorage.setItem(KEY, JSON.stringify(list)); } catch {}
+    return { sources: list, devices: [], subnets: [] };
+  }
+  const ops = {
+    add(src) {
+      if (helper) return call('api/add', src);
+      const list = state.sources.slice();
+      if (!list.some(s => s.url === src.url)) {
+        list.push(Object.assign({ id: 'net:' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6) }, src));
+      }
+      return localSave(list);
+    },
+    remove(id) {
+      return helper ? call('api/remove', { id }) : localSave(state.sources.filter(s => s.id !== id));
+    },
+    hide(id, hidden) {
+      if (helper) return call('api/hide', { id, hidden });
+      return localSave(state.sources.map(s => s.id === id ? Object.assign({}, s, { hidden }) : s));
+    },
+    rename(id, name) {
+      if (helper) return call('api/rename', { id, name });
+      return localSave(state.sources.map(s => s.id === id ? Object.assign({}, s, { name }) : s));
+    },
+    dismiss(ip, on) { return call('api/dismiss', { ip, on }); }
+  };
+  async function run(change) {
+    try {
+      const st = await change;
+      applyState(st);
+      return st;
+    } catch {
+      status('The Multiview helper did not answer. Check that it is still running.');
+      return null;
+    }
+  }
+
+  /* Make the wall match the list: one tile per shown source, one per device that still needs a login. */
+  function applyState(st) {
+    if (!st || !Array.isArray(st.sources)) return;
+    state = { sources: st.sources, devices: st.devices || [], subnets: st.subnets || [], scanned: !!st.scanned };
+    const want = new Map();
+    for (const s of state.sources) if (!s.hidden) want.set(s.id, { src: s });
+    for (const d of state.devices) if (d.status === 'login' && !d.dismissed) want.set('dev:' + d.ip, { dev: d });
+    for (const t of tiles.slice()) if (t.kind !== 'local' && !want.has(t.id)) removeTile(t);
+    for (const [id, w] of want) {
+      const t = tiles.find(x => x.id === id);
+      if (!t) { if (w.src) addNet(w.src); else addDevice(w.dev); continue; }
+      if (!w.src) continue;
+      const moved = t.src.url !== w.src.url || t.src.type !== w.src.type;
+      t.src = w.src;
+      if (shownName(w.src) !== t.name) t.setName(shownName(w.src));
+      if (moved) mountNet(t);
+    }
+    $('#empty-text').textContent = helper
+      ? 'Cameras on this computer and on the network appear here by themselves. A camera that needs a login asks for it once.'
+      : 'Cameras plugged into this computer appear here once you allow camera access.';
+    layout();
+    renderPanel();
+  }
+
+  /* ---------- network sources ---------- */
+  function normalise(url) {
+    url = url.trim();
+    if (/^(rtsps?|rtmps?|ndi|srt|udp):/i.test(url)) return url;
+    if (!/^https?:\/\//i.test(url)) url = 'http://' + url;
+    return url;
+  }
+
+  function detect(url) {
+    const u = url.toLowerCase();
+    if (/^ndi:/.test(u)) return 'ndi';
+    if (/^(rtsps?|rtmps?|srt|udp):/.test(u)) return 'rtsp';
+    if (/\.m3u8(\?|$)/.test(u)) return 'hls';
+    if (/whep/.test(u) || /\/api\/webrtc/.test(u)) return 'whep';
+    if (/\.(mp4|webm|ogv)(\?|$)/.test(u)) return 'video';
+    if (/\.html?(\?|$)/.test(u)) return 'page';
+    return 'mjpeg';
+  }
+
+  function hostOf(url) {
+    try { return new URL(url).host || url; } catch { return url; }
+  }
+  function shownName(src) { return src.name || hostOf(src.url); }
+
+  let hlsPromise = null;
+  function loadHls() {
+    if (window.Hls) return Promise.resolve(window.Hls);
+    if (!hlsPromise) {
+      hlsPromise = new Promise((res, rej) => {
+        const s = document.createElement('script');
+        s.src = HLS_URL;
+        s.onload = () => window.Hls ? res(window.Hls) : rej(new Error('no Hls'));
+        s.onerror = () => { hlsPromise = null; s.remove(); rej(new Error('load failed')); };
+        document.head.appendChild(s);
+      });
+    }
+    return hlsPromise;
+  }
+
+  function mountNet(t) {
+    t.clear();
+    t.set('wait', 'Connecting');
+    const src = t.src;
+    const bridged = src.kind === 'rtsp' || src.kind === 'ndi';
+    const type = bridged ? src.kind : (src.type && src.type !== 'auto' ? src.type : detect(src.url));
+    const gen = t.gen;
+    const alive = () => gen === t.gen;
+    const retry = text => {
+      if (!alive()) return;
+      t.clear();
+      t.set('error', text + ' Retrying.');
+      t.timer = setTimeout(() => mountNet(t), 8000);
+    };
+    const mountImage = (url, failText) => {
+      const img = new Image();
+      img.alt = '';
+      img.onload = () => { if (alive()) t.live(img.naturalWidth + '\u00d7' + img.naturalHeight); };
+      img.onerror = () => retry(failText);
+      t.media.appendChild(img);
+      t.cleanup.push(() => { img.onload = img.onerror = null; img.src = ''; });
+      img.src = url;
+    };
+
+    const bridge = path => {
+      if (t.port == null) {
+        const ports = helper.streamPorts && helper.streamPorts.length ? helper.streamPorts : [location.port];
+        t.port = ports[Math.floor(streamCount++ / 5) % ports.length];
+      }
+      return location.protocol + '//' + location.hostname + ':' + t.port + path;
+    };
+    /* Video the helper converts (RTSP, NDI). Read frame by frame, so a lost signal shows up instead of a frozen picture. */
+    const playBridge = async (url, failText) => {
+      const img = new Image();
+      img.alt = '';
+      t.media.appendChild(img);
+      const ctl = new AbortController();
+      let shown = null, loading = false, got = false, info = '', lastFrame = Date.now();
+      const watch = setInterval(() => { if (got && Date.now() - lastFrame > 8000) retry('Signal lost.'); }, 2000);
+      t.cleanup.push(() => {
+        clearInterval(watch);
+        ctl.abort();
+        img.onload = img.onerror = null;
+        if (shown) URL.revokeObjectURL(shown);
+      });
+      const show = jpg => {
+        lastFrame = Date.now();
+        if (loading) return;
+        loading = true;
+        const u = URL.createObjectURL(new Blob([jpg], { type: 'image/jpeg' }));
+        img.onload = () => {
+          if (shown) URL.revokeObjectURL(shown);
+          shown = u; loading = false; got = true;
+          const now = img.naturalWidth + '\u00d7' + img.naturalHeight;
+          if (now !== info && alive()) { info = now; t.live(now); }
+        };
+        img.onerror = () => { URL.revokeObjectURL(u); loading = false; };
+        img.src = u;
+      };
+      const join = (a, b) => { const o = new Uint8Array(a.length + b.length); o.set(a); o.set(b, a.length); return o; };
+      const headEnd = b => {
+        for (let i = 0; i + 3 < b.length && i < 4096; i++) {
+          if (b[i] === 13 && b[i + 1] === 10 && b[i + 2] === 13 && b[i + 3] === 10) return i;
+        }
+        return -1;
+      };
+      try {
+        const r = await fetch(url, { signal: ctl.signal, cache: 'no-store' });
+        if (!r.ok || !r.body) throw new Error('HTTP ' + r.status);
+        const reader = r.body.getReader();
+        let buf = new Uint8Array(0);
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf = join(buf, value);
+          for (;;) {
+            const head = headEnd(buf);
+            if (head < 0) {
+              if (buf.length > 4096) throw new Error('not a picture stream');
+              break;
+            }
+            const m = /content-length:\s*(\d+)/i.exec(String.fromCharCode.apply(null, buf.subarray(0, head)));
+            if (!m) { buf = buf.subarray(head + 4); continue; }
+            const start = head + 4, len = +m[1];
+            if (buf.length < start + len) break;
+            show(buf.slice(start, start + len));
+            buf = buf.subarray(start + len);
+          }
+        }
+      } catch {}
+      retry(got ? 'Signal lost.' : failText);
+    };
+
+    if (type === 'ndi' || type === 'rtsp' || !/^https?:\/\//i.test(src.url)) {
+      if (!helper || !bridged) {
+        t.set('error', 'A browser cannot play this kind of source by itself. Start the Multiview helper (python3 multiview.py) and open the multiview from there.');
+        return;
+      }
+      if (type === 'ndi' && !helper.ndi) {
+        t.set('error', 'NDI needs the NDI runtime library (libndi) on this computer. Install it, restart the Multiview helper, then reload this page.');
+        return;
+      }
+      if (!helper.ffmpeg) {
+        t.set('error', 'This source needs ffmpeg on this computer. Install it (sudo apt install ffmpeg), then reload this page.');
+        return;
+      }
+      /* An enlarged NDI tile gets the source's full-size stream; in the grid it gets the light preview. */
+      t.full = type === 'ndi' && solo === t;
+      playBridge(bridge('/api/stream?id=' + encodeURIComponent(src.id) + (t.full ? '&full=1' : '')), type === 'ndi'
+        ? 'No video from this NDI source. Check that it is still on the network.'
+        : 'No video from this camera right now.');
+      return;
+    }
+
+    if (type === 'mjpeg') {
+      mountImage(src.url, 'No picture from this address.');
+      return;
+    }
+
+    if (type === 'snapshot') {
+      let fails = 0;
+      const tick = () => {
+        if (!alive()) return;
+        const pre = new Image();
+        pre.alt = '';
+        pre.onload = () => {
+          if (!alive()) return;
+          fails = 0;
+          t.media.replaceChildren(pre);
+          t.live(pre.naturalWidth + '\u00d7' + pre.naturalHeight);
+          t.timer = setTimeout(tick, 1000);
+        };
+        pre.onerror = () => {
+          if (!alive()) return;
+          if (++fails >= 3) t.set('error', 'No picture from this address. Retrying.');
+          t.timer = setTimeout(tick, 3000);
+        };
+        pre.src = src.url + (src.url.includes('?') ? '&' : '?') + '_t=' + Date.now();
+      };
+      tick();
+      return;
+    }
+
+    if (type === 'page') {
+      const f = document.createElement('iframe');
+      f.referrerPolicy = 'no-referrer';
+      f.allow = 'autoplay; fullscreen';
+      f.src = src.url;
+      t.media.appendChild(f);
+      t.live('web page');
+      return;
+    }
+
+    const v = mkVideo(t);
+
+    if (type === 'video') {
+      v.loop = true;
+      v.onerror = () => retry('Stream did not load.');
+      v.src = src.url;
+      return;
+    }
+
+    if (type === 'hls') {
+      if (v.canPlayType('application/vnd.apple.mpegurl')) {
+        v.onerror = () => retry('Stream did not load.');
+        v.src = src.url;
+        return;
+      }
+      loadHls().then(Hls => {
+        if (!alive()) return;
+        if (!Hls.isSupported()) { t.set('error', 'This browser cannot play HLS.'); return; }
+        const h = new Hls({ lowLatencyMode: true });
+        t.cleanup.push(() => h.destroy());
+        h.on(Hls.Events.ERROR, (_, d) => {
+          if (d && d.fatal) setTimeout(() => retry('Stream did not load.'), 0);
+        });
+        h.loadSource(src.url);
+        h.attachMedia(v);
+      }).catch(() => {
+        if (alive()) t.set('error', 'The HLS player could not be downloaded. This source type needs internet access.');
+      });
+      return;
+    }
+
+    if (type === 'whep') {
+      let pc;
+      try { pc = new RTCPeerConnection(); }
+      catch { t.set('error', 'This browser does not support WebRTC.'); return; }
+      t.cleanup.push(() => pc.close());
+      pc.addTransceiver('video', { direction: 'recvonly' });
+      pc.addTransceiver('audio', { direction: 'recvonly' });
+      pc.ontrack = e => { if (e.streams[0]) v.srcObject = e.streams[0]; };
+      pc.onconnectionstatechange = () => {
+        if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') retry('Connection dropped.');
+      };
+      (async () => {
+        await pc.setLocalDescription(await pc.createOffer());
+        await new Promise(res => {
+          if (pc.iceGatheringState === 'complete') return res();
+          pc.addEventListener('icegatheringstatechange', () => {
+            if (pc.iceGatheringState === 'complete') res();
+          });
+          setTimeout(res, 1500);
+        });
+        const r = await fetch(src.url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/sdp' },
+          body: pc.localDescription.sdp
+        });
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        const sdp = await r.text();
+        if (alive()) await pc.setRemoteDescription({ type: 'answer', sdp });
+      })().catch(() => retry('Could not connect over WebRTC.'));
+      return;
+    }
+
+    t.set('error', 'Unknown source type.');
+  }
+
+  function editName(t) {
+    const nm = t.nameEl;
+    if (nm.querySelector('input')) return;
+    const input = document.createElement('input');
+    input.className = 'rename';
+    input.maxLength = 120;
+    input.value = t.name;
+    input.setAttribute('aria-label', 'Name for this camera');
+    nm.replaceChildren(input);
+    input.focus();
+    input.select();
+    let done = false;
+    const finish = save => {
+      if (done) return;
+      done = true;
+      const v = input.value.trim();
+      nm.textContent = t.name;
+      if (save && v && v !== t.name) run(ops.rename(t.id, v));
+    };
+    input.addEventListener('keydown', e => {
+      e.stopPropagation();
+      if (e.key === 'Enter') finish(true);
+      if (e.key === 'Escape') finish(false);
+    });
+    input.addEventListener('blur', () => finish(true));
+    input.addEventListener('dblclick', e => e.stopPropagation());
+  }
+
+  function addNet(src) {
+    const t = addTile({ id: src.id, name: shownName(src), kind: 'net' });
+    t.src = src;
+    t.nameEl.classList.add('can-edit');
+    t.nameEl.title = 'Double-click to rename';
+    t.nameEl.addEventListener('dblclick', e => { e.stopPropagation(); editName(t); });
+    closeButton(t, t.src.auto ? 'Hide this source' : 'Remove this source',
+      () => run(t.src.auto ? ops.hide(t.id, true) : ops.remove(t.id)));
+    mountNet(t);
+  }
+
+  function addDevice(dev) {
+    const t = addTile({ id: 'dev:' + dev.ip, name: dev.name, kind: 'device' });
+    t.set('login', dev.name + ' was found at ' + dev.ip + '. Sign in once to show its cameras.');
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'primary';
+    b.textContent = 'Sign in';
+    b.addEventListener('click', e => { e.stopPropagation(); openLogin(dev); });
+    b.addEventListener('dblclick', e => e.stopPropagation());
+    t.msg.appendChild(b);
+    closeButton(t, 'Not now', () => run(ops.dismiss(dev.ip, true)));
+  }
+
+  /* ---------- sign in to a camera or recorder ---------- */
+  const loginDlg = $('#login');
+  let loginDev = null, loginBusy = false;
+  function openLogin(dev) {
+    loginDev = dev;
+    $('#l-title').textContent = 'Sign in to ' + dev.name;
+    $('#l-where').textContent = 'Found on the network at ' + dev.ip + '.';
+    $('#l-user').value = 'admin';
+    $('#l-pass').value = '';
+    $('#l-error').textContent = '';
+    if ($('#scan').open) $('#scan').close();
+    loginDlg.showModal();
+    $('#l-pass').focus();
+  }
+  $('#l-cancel').addEventListener('click', () => { if (!loginBusy) loginDlg.close(); });
+  loginDlg.addEventListener('cancel', e => { if (loginBusy) e.preventDefault(); });
+  $('#l-form').addEventListener('submit', async e => {
+    e.preventDefault();
+    if (loginBusy || !loginDev) return;
+    loginBusy = true;
+    $('#l-go').disabled = true;
+    $('#l-error').textContent = 'Signing in and looking for its cameras. This can take up to a minute.';
+    const dev = loginDev;
+    try {
+      const st = await call('api/login', { ip: dev.ip, user: $('#l-user').value, password: $('#l-pass').value }, 150000);
+      applyState(st);
+      if (st.error) {
+        $('#l-error').textContent = st.error;
+      } else {
+        const n = (st.added || []).length;
+        loginDlg.close();
+        status(n ? 'Added ' + n + (n === 1 ? ' camera' : ' cameras') + ' from ' + dev.name + '.'
+                 : 'The cameras from ' + dev.name + ' are on the wall.');
+      }
+    } catch {
+      $('#l-error').textContent = 'The Multiview helper did not answer. Check that it is still running.';
+    } finally {
+      loginBusy = false;
+      $('#l-go').disabled = false;
+      $('#l-pass').value = '';
+    }
+  });
+
+  /* ---------- looking for cameras on the network ---------- */
+  let scanBusy = false;
+  async function scanNet(quiet) {
+    if (!helper || scanBusy) return;
+    scanBusy = true;
+    if (!quiet) status('Looking for cameras on the network', true);
+    renderPanel();
+    try {
+      const st = await call('api/scan', {}, 120000);
+      scanBusy = false;
+      applyState(st);
+      const n = (st.added || []).length;
+      if (n) status('Added ' + n + (n === 1 ? ' new source.' : ' new sources.'));
+      else if (!quiet) status('');
+    } catch {
+      if (!quiet) status('The network scan did not finish.');
+    } finally {
+      scanBusy = false;
+      renderPanel();
+    }
+  }
+
+  /* ---------- the Sources panel ---------- */
+  const scanDlg = $('#scan'), scanList = $('#scan-list'), scanStatus = $('#scan-status');
+  function row(badge, badgeClass, title, detail, action, onClick, off) {
+    const el = document.createElement('div');
+    el.className = 'src' + (off ? ' off' : '');
+    const b = document.createElement('span');
+    b.className = 'badge ' + badgeClass;
+    b.textContent = badge;
+    const name = document.createElement('b');
+    name.textContent = title;
+    el.append(b, name);
+    if (action) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = action;
+      btn.addEventListener('click', onClick);
+      el.append(btn);
+    }
+    const small = document.createElement('small');
+    small.textContent = detail;
+    el.append(small);
+    return el;
+  }
+  function renderPanel() {
+    if (!scanDlg.open) return;
+    const rows = [];
+    for (const d of state.devices) {
+      const need = d.status === 'login';
+      const detail = d.ip + ' \u00b7 ' + (need ? 'needs a login' : d.status === 'none' ? 'no video stream found'
+        : d.cameras + (d.cameras === 1 ? ' camera' : ' cameras'));
+      rows.push(row(need ? 'LOGIN' : d.kind.toUpperCase(), need ? 'k-login' : '', d.name, detail,
+        d.status !== 'ok' ? 'Sign in' : d.hasLogin ? 'Sign in again' : '', () => openLogin(d)));
+    }
+    for (const s of state.sources) {
+      const kind = s.kind === 'ndi' ? 'NDI' : s.kind === 'rtsp' ? 'RTSP' : 'WEB';
+      rows.push(row(kind, s.kind === 'ndi' ? 'k-ndi' : '', shownName(s), s.url + (s.hidden ? ' \u00b7 hidden' : ''),
+        s.hidden ? 'Show' : s.auto ? 'Hide' : 'Remove',
+        () => run(s.hidden ? ops.hide(s.id, false) : s.auto ? ops.hide(s.id, true) : ops.remove(s.id)), s.hidden));
+    }
+    scanList.replaceChildren(...rows);
+    let text;
+    if (!helper) {
+      text = 'Network and NDI cameras need the Multiview helper running on this computer. Start it with "python3 multiview.py" and open the multiview from there. Cameras plugged into this computer are found without it.';
+    } else if (scanBusy) {
+      text = 'Looking for cameras on the network. This takes a few seconds.';
+    } else {
+      text = state.subnets.length ? 'Searched ' + state.subnets.join(', ') + '.' : 'No network connection was found to search.';
+      if (!rows.length) text += ' Nothing was found yet.';
+      if (!helper.ffmpeg) text += ' ffmpeg is not installed, so RTSP and NDI cameras cannot be shown (sudo apt install ffmpeg).';
+      else if (!helper.ndi && state.sources.some(s => s.kind === 'ndi')) text += ' NDI sources cannot be shown until the NDI runtime library (libndi) is installed.';
+    }
+    scanStatus.textContent = text;
+    $('#scan-again').disabled = scanBusy;
+    $('#auto-row').hidden = !(helper && helper.canAutostart);
+    $('#auto').checked = !!(helper && helper.autostart);
+  }
+  $('#find').addEventListener('click', () => { scanDlg.showModal(); renderPanel(); });
+  $('#scan-again').addEventListener('click', () => { scanNet(); scanLocal(true); });
+  $('#scan-close').addEventListener('click', () => scanDlg.close());
+  $('#auto').addEventListener('change', async e => {
+    const on = e.target.checked;
+    try {
+      const st = await call('api/autostart', { on });
+      helper.autostart = !!st.autostart;
+      status(st.error || (helper.autostart ? 'Multiview will start by itself when you log in.' : 'Multiview will no longer start by itself.'));
+    } catch {
+      status('The Multiview helper did not answer.');
+    }
+    renderPanel();
+  });
+
+  /* ---------- add by address ---------- */
+  const dlg = $('#dlg');
+  $('#add').addEventListener('click', () => {
+    $('#form').reset();
+    $('#f-hint').textContent = helper
+      ? 'For a stream nothing found by itself. Works with RTSP (rtsp://user:password@192.168.1.60:554/stream1), MJPEG, snapshots, HLS, WebRTC, MP4 streams and camera web pages.'
+      : 'Plays directly: MJPEG, snapshots, HLS, WebRTC, MP4 streams and camera web pages. RTSP and NDI need the Multiview helper.';
+    dlg.showModal();
+    $('#f-name').focus();
+  });
+  $('#f-cancel').addEventListener('click', () => dlg.close());
+  $('#form').addEventListener('submit', () => {
+    const raw = $('#f-url').value.trim();
+    if (!raw) return;
+    run(ops.add({ name: $('#f-name').value.trim(), url: normalise(raw), type: $('#f-type').value }));
+  });
+
+  /* ---------- window ---------- */
+  function toggleFull() {
+    if (document.fullscreenElement) document.exitFullscreen();
+    else if (document.documentElement.requestFullscreen) document.documentElement.requestFullscreen().catch(() => {});
+  }
+  $('#full').addEventListener('click', toggleFull);
+  document.addEventListener('keydown', e => {
+    if (document.querySelector('dialog[open]') || /^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName)) return;
+    if (e.key === 'Escape' && solo) { solo = null; layout(); }
+    if (e.key === 'f' || e.key === 'F') toggleFull();
+  });
+
+  const clock = $('#clock');
+  const tickClock = () => { clock.textContent = new Date().toLocaleTimeString([], { hour12: false }); };
+  tickClock();
+  setInterval(tickClock, 1000);
+
+  window.addEventListener('resize', layout);
+  if (window.ResizeObserver) new ResizeObserver(layout).observe(stage);
+  if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
+    let deb;
+    navigator.mediaDevices.addEventListener('devicechange', () => {
+      clearTimeout(deb);
+      deb = setTimeout(() => scanLocal(false), 600);
+    });
+  }
+
+  /* ---------- start ---------- */
+  (async () => {
+    await findHelper();
+    if (helper && !(helper.version >= 2)) {
+      helper = null;
+      say('helper', 'An older Multiview helper is still running. Stop it (Ctrl+C in its terminal) and start multiview.py again.');
+    }
+    if (helper) {
+      try { applyState(await call('api/state', null, 5000)); } catch {}
+      const old = localLoad();   // sources saved by the earlier, browser-only version move to the helper once
+      if (old.length) {
+        try {
+          applyState(await call('api/import', { sources: old.map(s => ({ name: s.name || '', url: s.url, type: s.type || 'auto' })) }));
+          localStorage.removeItem(KEY);
+        } catch {}
+      }
+      scanNet();
+      setInterval(() => { if (!document.hidden) scanNet(true); }, 120000);
+    } else {
+      applyState({ sources: localLoad(), devices: [], subnets: [] });
+      if (!notes.helper) say('helper', 'Showing only cameras plugged into this computer. To find network and NDI cameras by themselves, start the Multiview helper once: python3 multiview.py');
+    }
+    layout();
+    scanLocal(false);
+  })();
+})();
+</script>
+</body>
+</html>
