@@ -26,6 +26,7 @@ import glob
 import hashlib
 import ipaddress
 import json
+import math
 import os
 import re
 import select
@@ -1187,6 +1188,185 @@ def ndi_ffmpeg_cmd(ffmpeg, width, height, full=False):
     else:
         cmd += ['-vf', 'scale=-2:min(540\\,ih)', '-q:v', '6']
     return cmd + ['-f', 'mpjpeg', 'pipe:1']
+
+
+# ---------------------------------------------------------------- NDI PTZ control
+# One video-less receiver per camera carries the commands. Page convention: pan +1 is right,
+# tilt +1 is up, zoom +1 is in. A camera that is not told to keep moving is stopped.
+NDI_BANDWIDTH_METADATA_ONLY = -10
+PTZ_STALE = 1.0           # seconds a move lasts without being repeated
+PTZ_IDLE = 60             # seconds before an unused control link is closed
+PTZ_LINKS = {}            # NDI source name -> PTZLink
+PTZ_LOCK = threading.Lock()
+_ptz_opening = {}         # NDI source name -> lock, so each camera is opened only once
+
+
+def ndi_ptz_api(lib):
+    """Declare libndi's PTZ functions. False when this library does not have them."""
+    handle, number = ctypes.c_void_p, ctypes.c_float
+    try:
+        for name, args in (('is_supported', []), ('pan_tilt_speed', [number, number]),
+                           ('zoom_speed', [number]), ('auto_focus', []),
+                           ('recall_preset', [ctypes.c_int, number]), ('store_preset', [ctypes.c_int])):
+            func = getattr(lib, 'NDIlib_recv_ptz_' + name)
+            func.restype = ctypes.c_bool
+            func.argtypes = [handle] + args
+    except AttributeError:
+        return False
+    return True
+
+
+def clamp_speed(v):
+    """A speed from the page, held to -1..1. ValueError for anything that is not a real number."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or (isinstance(v, float) and not math.isfinite(v)):
+        raise ValueError('speed must be a number')
+    return float(max(-1, min(1, v)))
+
+
+def preset_index(n):
+    """Presets 1-9 on the page are 0-8 to NDI."""
+    if type(n) is not int or not 1 <= n <= 9:
+        raise ValueError('preset must be 1 to 9')
+    return n - 1
+
+
+class PTZLink:
+    """The control connection to one camera. Safe to use from several threads; does nothing once closed."""
+
+    def __init__(self, lib, recv, pump=True):
+        self.lib, self.recv = lib, recv
+        self.lock = threading.RLock()
+        self.closed = self.moving = False
+        self.last_move = 0.0
+        self.last_used = time.monotonic()
+        self.pumping = pump
+        if pump:
+            threading.Thread(target=self._pump, daemon=True).start()
+
+    def _pump(self):
+        """Keep reading, so the camera's PTZ-supported flag arrives. Destroys the receiver when closed."""
+        try:
+            while not self.closed:
+                if self.lib.NDIlib_recv_capture_v2(self.recv, None, None, None, 500) == NDI_FRAME_ERROR:
+                    time.sleep(0.5)
+        finally:
+            with self.lock:
+                self.closed = True
+                self.lib.NDIlib_recv_destroy(self.recv)
+
+    def _call(self, func, *args):
+        with self.lock:
+            if self.closed:
+                return False
+            self.last_used = time.monotonic()
+            return bool(getattr(self.lib, 'NDIlib_recv_ptz_' + func)(self.recv, *args))
+
+    def supported(self):
+        return self._call('is_supported')
+
+    def move(self, pan, tilt, zoom):
+        pan, tilt, zoom = clamp_speed(pan), clamp_speed(tilt), clamp_speed(zoom)
+        with self.lock:
+            if self.closed:
+                return
+            self.moving = bool(pan or tilt or zoom)
+            self.last_move = time.monotonic()
+            self._call('pan_tilt_speed', -pan, tilt)    # libndi's pan is +1 = left
+            self._call('zoom_speed', zoom)
+
+    def stop(self):
+        self.move(0, 0, 0)
+
+    def focus(self):
+        self._call('auto_focus')
+
+    def recall(self, n):
+        self._call('recall_preset', preset_index(n), 1.0)
+
+    def store(self, n):
+        self._call('store_preset', preset_index(n))
+
+    def stop_if_stale(self, now):
+        with self.lock:
+            if self.moving and now - self.last_move > PTZ_STALE:
+                used = self.last_used
+                self.stop()
+                self.last_used = used       # stopping on our own is not use
+
+    def close(self):
+        with self.lock:
+            if self.closed:
+                return
+            if self.moving:
+                self.stop()
+            self.closed = True
+            if not self.pumping:            # otherwise _pump destroys it, after its current capture
+                self.lib.NDIlib_recv_destroy(self.recv)
+
+
+def ndi_control_recv(name):
+    """A receiver that carries no video, only commands. None when it cannot be opened."""
+    lib = ndi_lib()
+    if not lib or not ndi_ptz_api(lib):
+        return None
+    cfg = NDIRecvCreate()
+    cfg.source_to_connect_to.p_ndi_name = name.encode()
+    addr = ndi_address(name)
+    if addr:
+        cfg.source_to_connect_to.p_url_address = addr.encode()
+    cfg.bandwidth = NDI_BANDWIDTH_METADATA_ONLY
+    cfg.allow_video_fields = False
+    cfg.p_ndi_recv_name = b'Multiview PTZ'
+    return lib.NDIlib_recv_create_v3(ctypes.byref(cfg)) or None
+
+
+def ptz_link(name, open_recv=ndi_control_recv):
+    """The control link for a camera, opened on first use. None when it cannot be opened."""
+    with PTZ_LOCK:
+        opening = _ptz_opening.setdefault(name, threading.Lock())
+    with opening:                   # opening takes a second or more; PTZ_LOCK stays free for the watchdog
+        with PTZ_LOCK:
+            link = PTZ_LINKS.get(name)
+            if link:
+                link.last_used = time.monotonic()
+                return link
+        recv = open_recv(name)
+        if not recv:
+            return None
+        link = PTZLink(ndi_lib(), recv)
+        with PTZ_LOCK:
+            PTZ_LINKS[name] = link
+        return link
+
+
+def ptz_tick(now):
+    """Stop cameras that were not told to keep moving, and close links nobody is using."""
+    with PTZ_LOCK:
+        idle = [PTZ_LINKS.pop(name) for name, link in list(PTZ_LINKS.items()) if now - link.last_used > PTZ_IDLE]
+        links = list(PTZ_LINKS.values())
+    for link in links:
+        link.stop_if_stale(now)
+    for link in idle:
+        link.close()
+
+
+def ptz_watchdog():
+    while True:
+        time.sleep(0.25)
+        try:
+            ptz_tick(time.monotonic())
+        except Exception as e:      # this thread must not die: it is what stops a runaway camera
+            log('PTZ watchdog: %s' % e)
+
+
+@atexit.register
+def ptz_stop_all():
+    """Stop every moving camera and close all links, when the helper exits."""
+    with PTZ_LOCK:
+        links = list(PTZ_LINKS.values())
+        PTZ_LINKS.clear()
+    for link in links:
+        link.close()
 
 
 # ---------------------------------------------------------------- the local web server
