@@ -385,7 +385,7 @@
       live(info) {
         this.set('live');
         meta.textContent = info || '';
-        /* Ask once per mount whether this camera can move. */
+        /* Ask on each mount whether this camera can move. */
         if (this.src && this.src.kind === 'ndi' && helper && helper.version >= 3 && this.ptzGen !== this.gen) {
           this.ptzGen = this.gen;
           askPtz(this);
@@ -970,7 +970,10 @@
     t.nameEl.title = 'Double-click to rename';
     t.nameEl.addEventListener('dblclick', e => { e.stopPropagation(); editName(t); });
     closeButton(t, t.src.auto ? 'Hide this source' : 'Remove this source',
-      () => run(t.src.auto ? ops.hide(t.id, true) : ops.remove(t.id)));
+      () => {
+        if (ptzSel === t) selectPtz(null);   // stop it while the helper still knows the source
+        run(t.src.auto ? ops.hide(t.id, true) : ops.remove(t.id));
+      });
     mountNet(t);
   }
 
@@ -999,7 +1002,8 @@
   const pad = document.createElement('div');
   pad.id = 'ptz';
   pad.setAttribute('role', 'group');
-  pad.setAttribute('aria-label', 'Camera controls');
+  pad.setAttribute('aria-label',
+    'Camera controls. Arrow keys move, + and \u2212 zoom, 1 to 9 go to presets, Esc closes.');
   pad.addEventListener('click', e => e.stopPropagation());
   pad.addEventListener('dblclick', e => e.stopPropagation());
 
@@ -1016,11 +1020,19 @@
   function holdButton(parent, text, label, v) {
     const b = padButton(parent, text, label);
     b.className = 'hold';
+    b.tabIndex = -1;   // holding needs a pointer; the keyboard has its own keys
     b.addEventListener('pointerdown', e => {
       if (e.button !== 0) return;
       e.preventDefault();
       b.setPointerCapture(e.pointerId);
       hold('pointer' + e.pointerId, v);
+    });
+    /* With the pointer captured, pointerleave does not fire at the button's edge. */
+    b.addEventListener('pointermove', e => {
+      const r = b.getBoundingClientRect();
+      if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) {
+        release('pointer' + e.pointerId);
+      }
     });
     for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
       b.addEventListener(type, e => release('pointer' + e.pointerId));
@@ -1164,16 +1176,23 @@
     t.ptzButton = b;
   }
 
-  /* inUse: the check on the selected camera. One that stops answering keeps its pad. */
-  async function askPtz(t, inUse) {
+  /* inUse: the check on the selected camera. One that stops answering keeps its pad.
+     Otherwise a failed or negative answer is asked again, and only a last clear "no" takes the button away. */
+  async function askPtz(t, inUse, retries = 3) {
+    const gen = t.gen;
     let ok;
     try {
       ok = (await call('api/ptz?id=' + encodeURIComponent(t.id), null, 8000)).supported;
     } catch {
       if (inUse) padError(t);
+    }
+    if (!tiles.includes(t) || (!inUse && gen !== t.gen)) return;
+    if (!inUse && !ok && retries > 0) {
+      const timer = setTimeout(() => askPtz(t, false, retries - 1), 5000);
+      t.cleanup.push(() => clearTimeout(timer));
       return;
     }
-    if (!tiles.includes(t)) return;
+    if (ok === undefined) return;   // no answer is not a "no"
     if (inUse) {
       if (!ok) padError(t);
     } else if (ok) {

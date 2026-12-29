@@ -1689,6 +1689,18 @@ def running_helper():
         return None
 
 
+def ignore_exit_signals():
+    """A second signal must not cut short the camera stops made on the way out."""
+    for name in ('SIGTERM', 'SIGHUP', 'SIGINT'):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), signal.SIG_IGN)
+
+
+def exit_on_signal(*_):
+    ignore_exit_signals()
+    sys.exit(0)
+
+
 def serve(open_browser=True):
     if not os.path.exists(PAGE):
         sys.exit('camera-multiview.html must sit in the same folder as multiview.py (%s).' % HERE)
@@ -1715,15 +1727,16 @@ def serve(open_browser=True):
         Handler.stream_ports.append(port)
         threading.Thread(target=extra.serve_forever, daemon=True).start()
     log('Multiview running at %s   (Ctrl+C to stop)' % url)
-    signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))     # stop cleanly at logout too
+    signal.signal(signal.SIGTERM, exit_on_signal)             # stop cleanly at logout too
     if hasattr(signal, 'SIGHUP') and signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:    # not under nohup
-        signal.signal(signal.SIGHUP, lambda *a: sys.exit(0))  # and when its terminal is closed
+        signal.signal(signal.SIGHUP, exit_on_signal)          # and when its terminal is closed
     threading.Thread(target=ptz_watchdog, daemon=True).start()
     if open_browser:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
     try:
         main.serve_forever()
     except KeyboardInterrupt:
+        ignore_exit_signals()
         log('\nStopped.')
 
 

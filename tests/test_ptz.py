@@ -367,8 +367,16 @@ class ServeTest(unittest.TestCase):
     def test_sighup_and_sigterm_exit_cleanly(self):
         _, handlers = self.serve()
         for sig in (signal.SIGTERM, signal.SIGHUP):
-            with self.assertRaises(SystemExit):
+            with mock.patch.object(multiview.signal, 'signal'), self.assertRaises(SystemExit):
                 handlers[sig](sig, None)
+
+    def test_a_second_signal_cannot_cut_the_exit_short(self):
+        _, handlers = self.serve()
+        with mock.patch.object(multiview.signal, 'signal') as install:
+            with self.assertRaises(SystemExit):
+                handlers[signal.SIGTERM](signal.SIGTERM, None)
+        ignored = [getattr(signal, n) for n in ('SIGTERM', 'SIGHUP', 'SIGINT') if hasattr(signal, n)]
+        self.assertEqual(install.call_args_list, [mock.call(sig, signal.SIG_IGN) for sig in ignored])
 
     @unittest.skipUnless(hasattr(signal, 'SIGHUP'), 'no SIGHUP here')
     def test_ignored_sighup_stays_ignored(self):
