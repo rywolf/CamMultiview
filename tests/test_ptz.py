@@ -18,6 +18,7 @@ class FakeLib:
     def __init__(self):
         self.calls = []
         self.on_capture = None
+        self.sent = True            # what the PTZ calls answer; False is "not sent"
 
     def __getattr__(self, name):
         def call(*args):
@@ -25,7 +26,7 @@ class FakeLib:
             self.calls.append((short,) + args)
             if short == 'capture_v2' and self.on_capture:
                 return self.on_capture()
-            return True
+            return self.sent
         return call
 
 
@@ -122,6 +123,19 @@ class LinkTest(unittest.TestCase):
         self.assertEqual(self.lib.calls, [('pan_tilt_speed', 'recv', 0, 0), ('zoom_speed', 'recv', 0)])
         self.assertFalse(self.link.moving)
         self.assertEqual(self.link.last_used, 0.0)   # the watchdog does not count as use
+
+    def test_failed_stop_is_retried(self):
+        multiview.PTZ_LINKS['A'] = self.link
+        self.link.move(1, 0, 0)
+        self.lib.sent = False
+        self.link.stop()
+        self.assertTrue(self.link.moving)
+        self.link.last_move = self.link.last_used = 0.0
+        self.lib.sent = True
+        del self.lib.calls[:]
+        multiview.ptz_tick(1.2)
+        self.assertEqual(self.lib.calls, [('pan_tilt_speed', 'recv', 0, 0), ('zoom_speed', 'recv', 0)])
+        self.assertFalse(self.link.moving)
 
     def test_idle_link_closed(self):
         multiview.PTZ_LINKS['A'] = self.link

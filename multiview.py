@@ -1269,10 +1269,13 @@ class PTZLink:
         with self.lock:
             if self.closed:
                 return
-            self.moving = bool(pan or tilt or zoom)
+            moving = bool(pan or tilt or zoom)
+            self.moving = self.moving or moving
             self.last_move = time.monotonic()
-            self._call('pan_tilt_speed', -pan, tilt)    # libndi's pan is +1 = left
-            self._call('zoom_speed', zoom)
+            panned = self._call('pan_tilt_speed', -pan, tilt)    # libndi's pan is +1 = left
+            zoomed = self._call('zoom_speed', zoom)
+            if not moving and panned and zoomed:
+                self.moving = False     # a stop that was not sent is retried by the watchdog
 
     def stop(self):
         self.move(0, 0, 0)
