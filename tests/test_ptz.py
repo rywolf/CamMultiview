@@ -1,6 +1,9 @@
 """PTZ control links, tested with a fake libndi: no camera or real receiver is ever touched."""
 import functools
+import io
+import json
 import os
+import signal
 import sys
 import tempfile
 import unittest
@@ -186,6 +189,159 @@ class RegistryTest(unittest.TestCase):
             self.assertFalse(multiview.PTZ_LOCK.locked())
             return 'recv'
         multiview.ptz_link('A', opener)
+
+    def test_closed_link_is_replaced(self):
+        first = multiview.ptz_link('A', self.opener)
+        first.closed = True                 # what its reader thread does when it dies
+        second = multiview.ptz_link('A', self.opener)
+        self.assertIsNot(second, first)
+        self.assertFalse(second.closed)
+        self.assertIs(multiview.PTZ_LINKS['A'], second)
+        self.assertEqual(self.opened, ['A', 'A'])
+
+    def test_closed_link_is_dropped_when_reopening_fails(self):
+        multiview.ptz_link('A', self.opener).closed = True
+        self.assertIsNone(multiview.ptz_link('A', lambda name: None))
+        self.assertEqual(multiview.PTZ_LINKS, {})
+
+
+def use_temp_store(case):
+    """Give the test its own wall: one NDI camera and one RTSP camera."""
+    store = multiview.Store(os.path.join(tempfile.mkdtemp(), 'config.json'))
+    store.data['sources'] = [{'id': 'cam', 'kind': 'ndi', 'url': 'ndi://HOST (Cam)'},
+                             {'id': 'rtsp', 'kind': 'rtsp', 'url': 'rtsp://10.0.0.2/1'}]
+    patch = mock.patch.object(multiview, 'STORE', store)
+    patch.start()
+    case.addCleanup(patch.stop)
+
+
+class CommandTest(unittest.TestCase):
+    def setUp(self):
+        use_temp_store(self)
+        self.lib = FakeLib()
+        self.link = multiview.PTZLink(self.lib, 'recv', pump=False)
+        self.asked = []
+
+    def link_for(self, name):
+        self.asked.append(name)
+        return self.link
+
+    def run_op(self, src_id='cam', **req):
+        return multiview.ptz_command(src_id, req, link_for=self.link_for)
+
+    def assert_error(self, reply, code):
+        self.assertEqual(reply[0], code)
+        self.assertEqual(list(reply[1]), ['error'])
+
+    def test_unknown_source_404(self):
+        for src_id in ('nope', '', None, ['cam']):
+            self.assert_error(self.run_op(src_id, op='stop'), 404)
+        self.assertEqual(self.asked, [])
+
+    def test_non_ndi_400(self):
+        self.assert_error(self.run_op('rtsp', op='stop'), 400)
+        self.assertEqual(self.asked, [])
+
+    def test_bad_op_400(self):
+        for op in ('explode', None, ['move']):
+            self.assert_error(self.run_op(op=op), 400)
+        self.assertEqual(self.asked, [])      # an unknown command opens nothing
+        self.assert_error(self.run_op(op='move', pan='x', tilt=0, zoom=0), 400)
+        self.assert_error(self.run_op(op='move'), 400)
+        self.assert_error(self.run_op(op='recall', n=0), 400)
+        self.assert_error(self.run_op(op='store'), 400)
+        self.assertEqual(self.lib.calls, [])
+
+    def test_no_link_503(self):
+        self.assert_error(multiview.ptz_command('cam', {'op': 'stop'}, link_for=lambda name: None), 503)
+
+    def test_move_reaches_link(self):
+        self.assertEqual(self.run_op(op='move', pan=1, tilt=0.5, zoom=0), (200, {'ok': True}))
+        self.assertEqual(self.asked, ['HOST (Cam)'])
+        self.assertEqual(self.lib.calls, [('pan_tilt_speed', 'recv', -1.0, 0.5), ('zoom_speed', 'recv', 0.0)])
+
+    def test_other_ops_reach_link(self):
+        for req in ({'op': 'stop'}, {'op': 'focus'}, {'op': 'recall', 'n': 2}, {'op': 'store', 'n': 3}):
+            self.assertEqual(self.run_op(**req), (200, {'ok': True}), req)
+        self.assertEqual([c[0] for c in self.lib.calls],
+                         ['pan_tilt_speed', 'zoom_speed', 'auto_focus', 'recall_preset', 'store_preset'])
+
+    def test_unsent_command_502(self):
+        self.lib.sent = False
+        for req in ({'op': 'move', 'pan': 1, 'tilt': 0, 'zoom': 0}, {'op': 'stop'}, {'op': 'focus'},
+                    {'op': 'recall', 'n': 1}, {'op': 'store', 'n': 1}):
+            self.assertEqual(self.run_op(**req), (502, {'error': 'The camera is not answering.'}), req)
+
+    def test_closed_link_502(self):
+        self.link.close()
+        self.assertEqual(self.run_op(op='move', pan=1, tilt=0, zoom=0)[0], 502)
+
+    def test_status_reports_supported(self):
+        self.assertEqual(self.run_op(op='status'), (200, {'supported': True}))
+        self.lib.sent = False
+        self.assertEqual(self.run_op(op='status'), (200, {'supported': False}))
+
+
+class RouteTest(unittest.TestCase):
+    """The request handler on its own: no socket, no server."""
+
+    def request(self, method, path, body=None, **headers):
+        handler = multiview.Handler.__new__(multiview.Handler)
+        raw = json.dumps(body).encode()
+        handler.path = path
+        handler.headers = {'Host': 'localhost:8787', 'Content-Length': str(len(raw)), **headers}
+        handler.rfile = io.BytesIO(raw)
+        handler.send_json, handler.send_error = mock.Mock(), mock.Mock()
+        with mock.patch.object(multiview, 'ptz_command', return_value=(502, {'error': 'e'})) as command:
+            getattr(handler, 'do_' + method)()
+        return handler, command
+
+    def test_get_asks_for_status(self):
+        handler, command = self.request('GET', '/api/ptz?id=cam')
+        command.assert_called_once_with('cam', {'op': 'status'})
+        handler.send_json.assert_called_once_with({'error': 'e'}, 502)
+
+    def test_post_replies_with_the_command_result(self):
+        body = {'id': 'cam', 'op': 'stop'}
+        handler, command = self.request('POST', '/api/ptz', body, **{'X-Multiview': '1'})
+        command.assert_called_once_with('cam', body)
+        handler.send_json.assert_called_once_with({'error': 'e'}, 502)
+
+    def test_other_sites_are_refused(self):
+        for method, headers in (('GET', {'Sec-Fetch-Site': 'cross-site'}), ('POST', {}),
+                                ('POST', {'X-Multiview': '1', 'Origin': 'http://evil.example'})):
+            handler, command = self.request(method, '/api/ptz?id=cam', {'id': 'cam', 'op': 'stop'}, **headers)
+            handler.send_error.assert_called_once_with(403)
+            command.assert_not_called()
+
+
+class ServeTest(unittest.TestCase):
+    def serve(self, hup=signal.SIG_DFL):
+        """Run serve() with the server, threads and signals all faked. Nothing listens."""
+        with mock.patch.object(multiview, 'ThreadingHTTPServer'), \
+                mock.patch.object(multiview.threading, 'Thread') as thread, \
+                mock.patch.object(multiview.signal, 'signal') as install, \
+                mock.patch.object(multiview.signal, 'getsignal', return_value=hup), \
+                mock.patch.object(multiview.Handler, 'stream_ports', []), \
+                mock.patch.object(multiview, 'log'):
+            multiview.serve(open_browser=False)
+        return thread, {c.args[0]: c.args[1] for c in install.call_args_list}
+
+    def test_starts_the_watchdog(self):
+        thread, _ = self.serve()
+        self.assertIn(mock.call(target=multiview.ptz_watchdog, daemon=True), thread.call_args_list)
+
+    @unittest.skipUnless(hasattr(signal, 'SIGHUP'), 'no SIGHUP here')
+    def test_sighup_and_sigterm_exit_cleanly(self):
+        _, handlers = self.serve()
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            with self.assertRaises(SystemExit):
+                handlers[sig](sig, None)
+
+    @unittest.skipUnless(hasattr(signal, 'SIGHUP'), 'no SIGHUP here')
+    def test_ignored_sighup_stays_ignored(self):
+        _, handlers = self.serve(hup=signal.SIG_IGN)     # started with nohup
+        self.assertNotIn(signal.SIGHUP, handlers)
 
 
 class ApiTest(unittest.TestCase):

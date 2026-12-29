@@ -47,7 +47,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlparse, urlunparse
 from xml.sax.saxutils import escape as xml_escape
 
-API_VERSION = 2
+API_VERSION = 3
 PORT = 8787
 STREAM_PORTS = 4          # extra ports so many camera streams can run at once
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1268,7 +1268,7 @@ class PTZLink:
         pan, tilt, zoom = clamp_speed(pan), clamp_speed(tilt), clamp_speed(zoom)
         with self.lock:
             if self.closed:
-                return
+                return False
             moving = bool(pan or tilt or zoom)
             self.moving = self.moving or moving
             self.last_move = time.monotonic()
@@ -1276,18 +1276,19 @@ class PTZLink:
             zoomed = self._call('zoom_speed', zoom)
             if not moving and panned and zoomed:
                 self.moving = False     # a stop that was not sent is retried by the watchdog
+            return panned and zoomed
 
     def stop(self):
-        self.move(0, 0, 0)
+        return self.move(0, 0, 0)
 
     def focus(self):
-        self._call('auto_focus')
+        return self._call('auto_focus')
 
     def recall(self, n):
-        self._call('recall_preset', preset_index(n), 1.0)
+        return self._call('recall_preset', preset_index(n), 1.0)
 
     def store(self, n):
-        self._call('store_preset', preset_index(n))
+        return self._call('store_preset', preset_index(n))
 
     def stop_if_stale(self, now):
         with self.lock:
@@ -1330,9 +1331,10 @@ def ptz_link(name, open_recv=ndi_control_recv):
     with opening:                   # opening takes a second or more; PTZ_LOCK stays free for the watchdog
         with PTZ_LOCK:
             link = PTZ_LINKS.get(name)
-            if link:
+            if link and not link.closed:
                 link.last_used = time.monotonic()
                 return link
+            PTZ_LINKS.pop(name, None)       # closed: its reader thread died, so open a fresh one
         recv = open_recv(name)
         if not recv:
             return None
@@ -1370,6 +1372,36 @@ def ptz_stop_all():
         PTZ_LINKS.clear()
     for link in links:
         link.close()
+
+
+def ptz_command(src_id, req, link_for=ptz_link):
+    """Carry out one PTZ request from the page. Returns (HTTP status, reply)."""
+    with STORE.lock:
+        src = next((dict(s) for s in STORE.data['sources'] if s['id'] == src_id), None)
+    if not src:
+        return 404, {'error': 'No such camera.'}
+    if src['kind'] != 'ndi':
+        return 400, {'error': 'Only NDI cameras can be moved.'}
+    op = req.get('op')
+    if op not in ('status', 'move', 'stop', 'focus', 'recall', 'store'):
+        return 400, {'error': 'Unknown PTZ command.'}
+    link = link_for(src['url'][4:].lstrip('/'))
+    if not link:
+        return 503, {'error': 'Could not open a control connection to this camera.'}
+    if op == 'status':
+        return 200, {'supported': link.supported()}
+    try:
+        if op == 'move':
+            sent = link.move(req.get('pan'), req.get('tilt'), req.get('zoom'))
+        elif op in ('recall', 'store'):
+            sent = getattr(link, op)(req.get('n'))
+        else:
+            sent = getattr(link, op)()
+    except ValueError as e:
+        return 400, {'error': str(e)}
+    if not sent:
+        return 502, {'error': 'The camera is not answering.'}
+    return 200, {'ok': True}
 
 
 # ---------------------------------------------------------------- the local web server
@@ -1428,6 +1460,9 @@ class Handler(BaseHTTPRequestHandler):
         elif u.path == '/api/stream':
             query = parse_qs(u.query)
             self.stream(query.get('id', [''])[0], full=query.get('full', [''])[0] == '1')
+        elif u.path == '/api/ptz':
+            code, reply = ptz_command(parse_qs(u.query).get('id', [''])[0], {'op': 'status'})
+            self.send_json(reply, code)
         else:
             self.send_error(404)
 
@@ -1444,6 +1479,9 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(req, dict):
             return self.send_error(400)
         path = urlparse(self.path).path
+        if path == '/api/ptz':      # answers with its own result, not the wall's state
+            code, reply = ptz_command(req.get('id'), req)
+            return self.send_json(reply, code)
         extra = {}
 
         def text(key, limit=300):
@@ -1672,6 +1710,9 @@ def serve(open_browser=True):
         threading.Thread(target=extra.serve_forever, daemon=True).start()
     log('Multiview running at %s   (Ctrl+C to stop)' % url)
     signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))     # stop cleanly at logout too
+    if hasattr(signal, 'SIGHUP') and signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:    # not under nohup
+        signal.signal(signal.SIGHUP, lambda *a: sys.exit(0))  # and when its terminal is closed
+    threading.Thread(target=ptz_watchdog, daemon=True).start()
     if open_browser:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
     try:
