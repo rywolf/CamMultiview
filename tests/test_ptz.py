@@ -276,10 +276,42 @@ class CommandTest(unittest.TestCase):
         self.link.close()
         self.assertEqual(self.run_op(op='move', pan=1, tilt=0, zoom=0)[0], 502)
 
-    def test_status_reports_supported(self):
-        self.assertEqual(self.run_op(op='status'), (200, {'supported': True}))
+    def status(self, flag_on_poll):
+        """Ask for status on a fake clock, the camera's flag arriving on the given poll (None: never).
+        Returns (reply, polls made, seconds waited)."""
+        now, polls = [100.0], []
+
+        def supported():
+            self.assertFalse(multiview.STORE.lock._is_owned())     # nothing global is held while waiting
+            self.assertFalse(multiview.PTZ_LOCK.locked())
+            polls.append(now[0])
+            return flag_on_poll is not None and len(polls) >= flag_on_poll
+
+        def sleep(seconds):
+            now[0] += seconds
+        self.link.supported = supported
+        with mock.patch.object(multiview, 'time', mock.Mock(monotonic=lambda: now[0], sleep=sleep)):
+            reply = self.run_op(op='status')
+        return reply, len(polls), now[0] - 100.0
+
+    def test_status_returns_at_once_when_the_flag_is_there(self):
+        self.assertEqual(self.status(flag_on_poll=1), ((200, {'supported': True}), 1, 0.0))
+
+    def test_status_waits_for_the_flag(self):
+        reply, polls, waited = self.status(flag_on_poll=5)
+        self.assertEqual((reply, polls), ((200, {'supported': True}), 5))
+        self.assertAlmostEqual(waited, 0.4)
+
+    def test_status_gives_up_after_the_wait(self):
+        reply, _, waited = self.status(flag_on_poll=None)
+        self.assertEqual(reply, (200, {'supported': False}))
+        self.assertAlmostEqual(waited, 3.0, delta=0.11)
+
+    def test_status_wait_can_be_turned_off(self):
         self.lib.sent = False
-        self.assertEqual(self.run_op(op='status'), (200, {'supported': False}))
+        self.assertEqual(multiview.ptz_command('cam', {'op': 'status'}, link_for=self.link_for, wait=0),
+                         (200, {'supported': False}))
+        self.assertEqual(self.lib.calls, [('is_supported', 'recv')])
 
 
 class RouteTest(unittest.TestCase):

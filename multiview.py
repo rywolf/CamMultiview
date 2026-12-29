@@ -1374,8 +1374,9 @@ def ptz_stop_all():
         link.close()
 
 
-def ptz_command(src_id, req, link_for=ptz_link):
-    """Carry out one PTZ request from the page. Returns (HTTP status, reply)."""
+def ptz_command(src_id, req, link_for=ptz_link, wait=3.0):
+    """Carry out one PTZ request from the page. Returns (HTTP status, reply).
+    A status request gives the camera up to `wait` seconds to say that it can move."""
     with STORE.lock:
         src = next((dict(s) for s in STORE.data['sources'] if s['id'] == src_id), None)
     if not src:
@@ -1388,8 +1389,13 @@ def ptz_command(src_id, req, link_for=ptz_link):
     link = link_for(src['url'][4:].lstrip('/'))
     if not link:
         return 503, {'error': 'Could not open a control connection to this camera.'}
-    if op == 'status':
-        return 200, {'supported': link.supported()}
+    if op == 'status':      # on a new link the camera's flag takes a moment to arrive
+        deadline = time.monotonic() + wait
+        supported = link.supported()
+        while not supported and time.monotonic() < deadline:
+            time.sleep(0.1)
+            supported = link.supported()
+        return 200, {'supported': supported}
     try:
         if op == 'move':
             sent = link.move(req.get('pan'), req.get('tilt'), req.get('zoom'))
