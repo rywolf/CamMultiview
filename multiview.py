@@ -18,6 +18,7 @@ only (127.0.0.1) and cannot be reached from the network.
 Camera logins typed into the page are kept in ~/.config/multiview/config.json,
 readable only by you, and are never sent back to the browser.
 """
+import array
 import atexit
 import base64
 import concurrent.futures as cf
@@ -28,6 +29,7 @@ import ipaddress
 import json
 import math
 import os
+import queue
 import re
 import select
 import shutil
@@ -47,8 +49,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlparse, urlunparse
 from xml.sax.saxutils import escape as xml_escape
 
-API_VERSION = 3
-PORT = 8787
+API_VERSION = 4
+PORT = int(os.environ.get('MULTIVIEW_PORT') or 8787)    # another port, to try a second copy beside the running one
 STREAM_PORTS = 4          # extra ports so many camera streams can run at once
 HERE = os.path.dirname(os.path.abspath(__file__))
 PAGE = os.path.join(HERE, 'camera-multiview.html')
@@ -316,15 +318,39 @@ def mdns_discover(ifaces, wait=3.0):
 
 
 # ---------------------------------------------------------------- RTSP port check
-def scan_hosts(ifaces, limit=1024):
+def parse_subnets(text):
+    """Extra networks typed by the user, as (['10.0.100.0/24', ...], error text or None)."""
+    out = []
+    for part in re.split(r'[\s,;]+', text or ''):
+        if not part:
+            continue
+        try:
+            net = ipaddress.ip_network(part, strict=False)
+        except ValueError:
+            return [], '"%s" is not a network address. Write it like 10.0.100.0/24.' % part[:40]
+        if net.version != 4 or net.prefixlen < 22:
+            return [], '%s is too large to search. Use /22 or smaller, for example 10.0.100.0/24.' % net
+        if str(net) not in out:
+            out.append(str(net))
+    if len(out) > 8:
+        return [], 'At most 8 extra networks can be searched.'
+    return out, None
+
+
+def scan_hosts(ifaces, extra=(), limit=2560):
     hosts, nets = [], []
-    for ip, prefix in ifaces:
-        net = ipaddress.ip_network('%s/%d' % (ip, max(prefix, 24)), strict=False)
+    wanted = [ipaddress.ip_network('%s/%d' % (ip, max(prefix, 24)), strict=False) for ip, prefix in ifaces]
+    for text in extra:
+        try:
+            wanted.append(ipaddress.ip_network(text, strict=False))
+        except ValueError:
+            pass
+    for net in wanted:
         if net in nets:
             continue
         nets.append(net)
-        hosts += [str(h) for h in net.hosts()] or [ip]
-    return hosts[:limit], [str(n) for n in nets]
+        hosts += [str(h) for h in net.hosts()] or [str(net.network_address)]
+    return list(dict.fromkeys(hosts))[:limit], [str(n) for n in nets]
 
 
 def rtsp_probe(ip, port):
@@ -375,9 +401,9 @@ def merge(onvif, mdns, rtsp):
     return rows
 
 
-def scan():
+def scan(extra=()):
     ifaces = interfaces()
-    hosts, nets = scan_hosts(ifaces)
+    hosts, nets = scan_hosts(ifaces, extra)
     with cf.ThreadPoolExecutor(3) as ex:
         f_onvif = ex.submit(onvif_discover, ifaces)
         f_mdns = ex.submit(mdns_discover, ifaces)
@@ -881,7 +907,7 @@ class Store:
     def __init__(self, path):
         self.path = path
         self.lock = threading.RLock()
-        self.data = {'sources': [], 'logins': {}, 'dismissed': [], 'known': {}}
+        self.data = {'sources': [], 'logins': {}, 'dismissed': [], 'known': {}, 'subnets': [], 'recordDir': ''}
         try:
             with open(path) as f:
                 saved = json.load(f)
@@ -997,7 +1023,9 @@ def refresh():
             return []
         SCAN['busy'] = True
         try:
-            res = scan()
+            with STORE.lock:
+                extra = list(STORE.data['subnets'])
+            res = scan(extra)
             added = auto_add(res)
             SCAN['result'], SCAN['at'] = res, time.time()
         finally:
@@ -1030,8 +1058,11 @@ def state(extra=None):
                                   'login' if ANON_TRIED.get(r['ip'], 'auth') == 'auth' else 'none',
                         'hasLogin': r['ip'] in logins,
                         'dismissed': ('dev:' + r['ip']) in dismissed})
+    with STORE.lock:
+        extra_nets = list(STORE.data['subnets'])
     out = {'sources': sources, 'devices': devices, 'subnets': res.get('subnets', []),
-           'scanned': SCAN['result'] is not None, 'scanning': SCAN['busy']}
+           'scanned': SCAN['result'] is not None, 'scanning': SCAN['busy'],
+           'extraSubnets': extra_nets, 'recordDir': record_dir(), 'recording': rec_state()}
     out.update(extra or {})
     return out
 
@@ -1410,6 +1441,495 @@ def ptz_command(src_id, req, link_for=ptz_link, wait=3.0):
     return 200, {'ok': True}
 
 
+# ---------------------------------------------------------------- sound: levels and listening
+class NDIAudioFrame(ctypes.Structure):
+    _fields_ = [('sample_rate', ctypes.c_int), ('no_channels', ctypes.c_int), ('no_samples', ctypes.c_int),
+                ('timecode', ctypes.c_int64), ('p_data', ctypes.c_void_p), ('channel_stride_in_bytes', ctypes.c_int),
+                ('p_metadata', ctypes.c_void_p), ('timestamp', ctypes.c_int64)]
+
+
+NDI_FRAME_AUDIO = 2
+NDI_BANDWIDTH_AUDIO_ONLY = 10
+NDI_GAIN = 0.1         # NDI sound keeps 20 dB of headroom: full scale is 10.0, not 1.0
+AUDIO_IDLE = 5.0       # a tap nobody has asked about for this long is closed
+AUDIO_RETRY = 20.0     # a source whose sound could not be opened is left alone for this long
+NET_KINDS = ('rtsp', 'ndi')
+
+
+def find_source(sid):
+    with STORE.lock:
+        return next((dict(s) for s in STORE.data['sources'] if s['id'] == sid), None)
+
+
+def ndi_name(src):
+    return src['url'][4:].lstrip('/')
+
+
+def ndi_audio_api(lib):
+    """Declare libndi's audio call. False when this library does not have it."""
+    try:
+        lib.NDIlib_recv_free_audio_v2.restype = None
+        lib.NDIlib_recv_free_audio_v2.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    except AttributeError:
+        return False
+    return True
+
+
+def ndi_recv(name, bandwidth, color_format=0, label=b'Multiview'):
+    """Open an NDI receiver. None when the library is missing or the source cannot be opened."""
+    lib = ndi_lib()
+    if not lib:
+        return None
+    cfg = NDIRecvCreate()
+    cfg.source_to_connect_to.p_ndi_name = name.encode()
+    addr = ndi_address(name)
+    if addr:
+        cfg.source_to_connect_to.p_url_address = addr.encode()
+    cfg.color_format = color_format
+    cfg.bandwidth = bandwidth
+    cfg.allow_video_fields = False
+    cfg.p_ndi_recv_name = label
+    return lib.NDIlib_recv_create_v3(ctypes.byref(cfg)) or None
+
+
+def pcm_peak(samples):
+    """Largest sample of an array of floats, 0.0 for silence or nonsense."""
+    if not samples:
+        return 0.0
+    peak = max(max(samples), -min(samples))
+    return peak if 0.0 <= peak < 1e6 else 0.0
+
+
+def ndi_pcm(frame):
+    """One NDI audio frame as (rate, channels, interleaved float32 bytes, peak). At most two channels are kept."""
+    n, ch = frame.no_samples, frame.no_channels
+    if not frame.p_data or n <= 0 or ch <= 0 or frame.sample_rate <= 0:
+        return None
+    stride = frame.channel_stride_in_bytes or n * 4
+    use = min(ch, 2)
+    planes = [array.array('f', ctypes.string_at(frame.p_data + c * stride, n * 4)) for c in range(use)]
+    peak = max(pcm_peak(p) for p in planes)
+    if use == 1:
+        return frame.sample_rate, 1, planes[0].tobytes(), peak
+    out = array.array('f', bytes(n * 8))
+    out[0::2], out[1::2] = planes[0], planes[1]
+    return frame.sample_rate, 2, out.tobytes(), peak
+
+
+class AudioTap:
+    """The sound of one source, decoded once and shared by its level meter and anyone listening."""
+
+    def __init__(self, src, start=True):
+        self.src = src
+        self.gain = NDI_GAIN if src['kind'] == 'ndi' else 1.0
+        self.rate = self.channels = None
+        self.peak = None               # loudest sample since the last look; None until sound arrives
+        self.asked = time.time()
+        self.ended = None
+        self.listeners = set()
+        self.lock = threading.Lock()
+        self.stopping = threading.Event()
+        self.proc = None
+        if start:
+            threading.Thread(target=self._run, daemon=True).start()
+
+    def feed(self, rate, channels, data, peak):
+        with self.lock:
+            self.rate, self.channels = rate, channels
+            self.peak = max(self.peak or 0.0, peak * self.gain)
+            for q in self.listeners:
+                try:
+                    q.put_nowait(data)
+                except queue.Full:
+                    pass           # a listener that fell behind skips ahead
+
+    def take_level(self):
+        with self.lock:
+            level = self.peak
+            if level is not None:
+                self.peak = 0.0
+            return level
+
+    def _run(self):
+        try:
+            if self.src['kind'] == 'ndi':
+                self._ndi()
+            else:
+                self._rtsp()
+        except Exception:
+            pass
+        finally:
+            with self.lock:
+                self.ended = time.time()
+                for q in self.listeners:
+                    try:
+                        q.put_nowait(None)
+                    except queue.Full:
+                        pass
+
+    def _ndi(self):
+        lib = ndi_lib()
+        if not lib or not ndi_audio_api(lib):
+            return
+        recv = ndi_recv(ndi_name(self.src), NDI_BANDWIDTH_AUDIO_ONLY, label=b'Multiview audio')
+        if not recv:
+            return
+        frame = NDIAudioFrame()
+        try:
+            while not self.stopping.is_set():
+                kind = lib.NDIlib_recv_capture_v2(recv, None, ctypes.addressof(frame), None, 500)
+                if kind == NDI_FRAME_ERROR:
+                    break
+                if kind != NDI_FRAME_AUDIO:
+                    continue
+                try:
+                    pcm = ndi_pcm(frame)
+                finally:
+                    lib.NDIlib_recv_free_audio_v2(recv, ctypes.addressof(frame))
+                if pcm:
+                    self.feed(*pcm)
+        finally:
+            lib.NDIlib_recv_destroy(recv)
+
+    def _rtsp(self):
+        ffmpeg = shutil.which('ffmpeg')
+        if not ffmpeg:
+            return
+        self.proc = spawn([ffmpeg, '-nostdin', '-loglevel', 'error', '-rtsp_transport', 'tcp',
+                           '-i', with_login(self.src['url']), '-vn', '-f', 'f32le', '-ar', '48000', '-ac', '2',
+                           'pipe:1'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        try:
+            while not self.stopping.is_set():
+                chunk = self.proc.stdout.read(19200)        # a twentieth of a second
+                chunk = chunk[:len(chunk) - len(chunk) % 8]
+                if not chunk:
+                    break
+                self.feed(48000, 2, chunk, pcm_peak(array.array('f', chunk)))
+        finally:
+            reap(self.proc)
+
+    def close(self):
+        self.stopping.set()
+        proc = self.proc
+        if proc is not None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+
+AUDIO = {}             # source id -> AudioTap
+AUDIO_LOCK = threading.Lock()
+
+
+def audio_tap(sid, make=AudioTap):
+    """The tap for a source, opened on first use. None for a source that has no sound to offer."""
+    src = find_source(sid)
+    if not src or src['kind'] not in NET_KINDS:
+        return None
+    now = time.time()
+    with AUDIO_LOCK:
+        tap = AUDIO.get(sid)
+        if tap is not None and tap.ended is not None:
+            if now - tap.ended < AUDIO_RETRY:
+                return None
+            tap = None
+        if tap is None:
+            tap = AUDIO[sid] = make(src)
+        tap.asked = now
+        return tap
+
+
+def audio_tick(now):
+    """Close taps nobody is watching or listening to."""
+    with AUDIO_LOCK:
+        idle = [(sid, tap) for sid, tap in AUDIO.items()
+                if not tap.listeners and now - tap.asked > (AUDIO_RETRY if tap.ended is not None else AUDIO_IDLE)]
+        for sid, _ in idle:
+            del AUDIO[sid]
+    for _, tap in idle:
+        tap.close()
+
+
+def audio_levels(ids):
+    out = {}
+    for sid in ids[:64]:
+        tap = audio_tap(sid)
+        out[sid] = tap.take_level() if tap else None
+    return out
+
+
+def housekeeping():
+    while True:
+        time.sleep(1.0)
+        try:
+            audio_tick(time.time())
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------- recording
+DEFAULT_RECORD_DIR = os.path.join(os.path.expanduser('~'), 'Videos', 'Multiview')
+
+
+def record_dir():
+    with STORE.lock:
+        return STORE.data['recordDir'] or DEFAULT_RECORD_DIR
+
+
+def check_record_dir(text):
+    """A folder typed by the user as (absolute path, error text or None). Empty means the default folder."""
+    text = (text or '').strip()
+    if not text:
+        return '', None
+    path = os.path.abspath(os.path.expanduser(text))
+    try:
+        os.makedirs(path, exist_ok=True)
+    except OSError as e:
+        return '', 'Could not use that folder: %s' % (e.strerror or e)
+    if not os.access(path, os.W_OK):
+        return '', 'That folder cannot be written to.'
+    return path, None
+
+
+def rec_path(name, folder=None, now=None):
+    """Where a new recording of this camera goes. Never an existing file."""
+    folder = folder or record_dir()
+    os.makedirs(folder, exist_ok=True)
+    safe = re.sub(r'[^\w.\- ()]+', '_', name or '').strip(' ._')[:80] or 'camera'
+    base = '%s %s' % (safe, time.strftime('%Y-%m-%d %H.%M.%S', time.localtime(now)))
+    path, n = os.path.join(folder, base + '.mkv'), 1
+    while os.path.exists(path):
+        n += 1
+        path = os.path.join(folder, '%s (%d).mkv' % (base, n))
+    return path
+
+
+def drain(q, f):
+    """Write what a queue hands over until it hands over None."""
+    try:
+        while True:
+            data = q.get()
+            if data is None:
+                break
+            f.write(data)
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            f.close()
+        except OSError:
+            pass
+
+
+def offer(q, data):
+    try:
+        q.put_nowait(data)
+    except queue.Full:
+        pass               # the disk or the encoder cannot keep up: drop this piece rather than stall the camera
+
+
+class Recording:
+    """One camera being written to a file until stop() is called or the camera goes away."""
+
+    def __init__(self, src, path):
+        self.src, self.path = src, path
+        self.since = time.time()
+        self.error = None
+        self.done = False
+        self.stopping = threading.Event()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        try:
+            ffmpeg = shutil.which('ffmpeg')
+            if not ffmpeg:
+                raise RuntimeError('ffmpeg is not installed.')
+            if self.src['kind'] == 'ndi':
+                self._ndi(ffmpeg)
+            else:
+                self._rtsp(ffmpeg)
+            if not self.stopping.is_set():
+                self.error = 'The camera stopped sending, so the recording ended.'
+        except Exception as e:
+            self.error = str(e) or 'The recording failed.'
+        finally:
+            self.done = True
+
+    def _finish(self, proc, interrupt):
+        """Let ffmpeg close the file properly."""
+        if proc.poll() is None and interrupt:
+            try:
+                proc.send_signal(signal.SIGINT)
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        PROCS.discard(proc)
+
+    def _rtsp(self, ffmpeg):
+        """The camera's own stream, copied as it is: no quality is lost and little work is done."""
+        proc = spawn([ffmpeg, '-nostdin', '-loglevel', 'error', '-y', '-rtsp_transport', 'tcp',
+                      '-i', with_login(self.src['url']), '-map', '0:v:0', '-map', '0:a?', '-c', 'copy',
+                      '-f', 'matroska', self.path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL)
+        try:
+            while proc.poll() is None and not self.stopping.wait(0.5):
+                pass
+        finally:
+            self._finish(proc, interrupt=True)
+        if not self.stopping.is_set() and not os.path.exists(self.path):
+            raise RuntimeError('No video from this camera, so nothing was recorded.')
+
+    def _ndi(self, ffmpeg):
+        """The source's full-size picture and its sound, encoded here (NDI has no file format of its own)."""
+        lib = ndi_lib()
+        if not lib:
+            raise RuntimeError('The NDI runtime library (libndi) is not installed.')
+        sound = ndi_audio_api(lib)
+        recv = ndi_recv(ndi_name(self.src), 100, color_format=100, label=b'Multiview recorder')
+        if not recv:
+            raise RuntimeError('Could not open this NDI source.')
+        video, audio = NDIVideoFrame(), NDIAudioFrame()
+        proc = size = fmt = first_sound = seen = None
+        vq, aq, writers = queue.Queue(6), queue.Queue(400), []
+        deadline = time.time() + 10
+        try:
+            while not self.stopping.is_set():
+                kind = lib.NDIlib_recv_capture_v2(recv, ctypes.byref(video),
+                                                  ctypes.addressof(audio) if sound else None, None, 500)
+                if kind == NDI_FRAME_ERROR:
+                    break
+                if kind == NDI_FRAME_AUDIO:
+                    try:
+                        pcm = ndi_pcm(audio)
+                    finally:
+                        lib.NDIlib_recv_free_audio_v2(recv, ctypes.addressof(audio))
+                    if pcm and proc is None:
+                        first_sound = first_sound or pcm[:2]
+                    elif pcm and pcm[:2] == fmt:
+                        offer(aq, pcm[2])
+                elif kind == NDI_FRAME_VIDEO:
+                    try:
+                        w, h, stride = video.xres, video.yres, video.line_stride_in_bytes
+                        if not video.p_data or w <= 0 or h <= 0:
+                            continue
+                        if video.FourCC not in NDI_UYVY:
+                            raise RuntimeError('This NDI source sends a picture format that cannot be recorded here.')
+                        if proc is None:
+                            seen = seen or time.time()
+                            if sound and first_sound is None and time.time() - seen < 1.5:
+                                continue       # give the sound a moment to show up before the file is laid out
+                            size, fmt = (w, h), first_sound
+                            proc, pipes = self._encoder(ffmpeg, w, h, fmt)
+                            for q, f in zip((vq, aq), pipes):
+                                t = threading.Thread(target=drain, args=(q, f), daemon=True)
+                                t.start()
+                                writers.append((q, t))
+                        elif (w, h) != size:
+                            break              # the camera changed its picture size: end this file cleanly
+                        row = w * 2
+                        if stride <= row:
+                            offer(vq, ctypes.string_at(video.p_data, row * h))
+                        else:
+                            raw = ctypes.string_at(video.p_data, stride * h)
+                            offer(vq, b''.join(raw[y * stride:y * stride + row] for y in range(h)))
+                    finally:
+                        lib.NDIlib_recv_free_video_v2(recv, ctypes.byref(video))
+                elif proc is None and time.time() > deadline:
+                    raise RuntimeError('No video from this NDI source, so nothing was recorded.')
+                if proc is not None and proc.poll() is not None:
+                    raise RuntimeError('The recording stopped by itself. Check that the disk is not full.')
+        finally:
+            lib.NDIlib_recv_destroy(recv)
+            for q, t in writers:
+                try:
+                    q.put(None, timeout=5)
+                except queue.Full:
+                    if proc is not None:
+                        proc.kill()
+            for q, t in writers:
+                t.join(timeout=10)
+            if proc is not None:
+                self._finish(proc, interrupt=False)
+
+    def _encoder(self, ffmpeg, w, h, fmt):
+        """Start ffmpeg for raw pictures on its standard input and, when there is sound, raw sound on a second pipe."""
+        cmd = [ffmpeg, '-nostdin', '-loglevel', 'error', '-y',
+               '-thread_queue_size', '64', '-use_wallclock_as_timestamps', '1',
+               '-f', 'rawvideo', '-pix_fmt', 'uyvy422', '-video_size', '%dx%d' % (w, h), '-i', 'pipe:0']
+        fds = ()
+        if fmt:
+            r, wr = os.pipe()
+            fds = (r,)
+            cmd += ['-thread_queue_size', '256', '-use_wallclock_as_timestamps', '1',
+                    '-f', 'f32le', '-ar', str(fmt[0]), '-ac', str(fmt[1]), '-i', 'pipe:%d' % r]
+        cmd += ['-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '21', '-pix_fmt', 'yuv420p', '-fps_mode', 'vfr']
+        if fmt:
+            cmd += ['-af', 'volume=%g,aresample=async=1000' % NDI_GAIN, '-c:a', 'aac', '-b:a', '192k']
+        cmd += ['-f', 'matroska', self.path]
+        proc = spawn(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, pass_fds=fds)
+        pipes = [proc.stdin]
+        if fmt:
+            os.close(r)
+            pipes.append(os.fdopen(wr, 'wb'))
+        return proc, pipes
+
+    def stop(self):
+        self.stopping.set()
+
+    def wait(self, timeout=30):
+        self.thread.join(timeout=timeout)
+
+
+RECS = {}              # source id -> Recording
+REC_LOCK = threading.Lock()
+
+
+def rec_start(sid, make=Recording):
+    """Start recording a source. Returns an error text, or None."""
+    src = find_source(sid)
+    if not src or src['kind'] not in NET_KINDS:
+        return 'Only network and NDI cameras can be recorded.'
+    with REC_LOCK:
+        cur = RECS.get(sid)
+        if cur is not None and not cur.done:
+            return None
+        try:
+            path = rec_path(src.get('name') or sid)
+        except OSError as e:
+            return 'Could not write to %s: %s' % (record_dir(), e.strerror or e)
+        RECS[sid] = make(src, path)
+    log('Recording %s to %s' % (src.get('name') or sid, path))
+    return None
+
+
+def rec_stop(sids=None, wait=True):
+    """Stop these recordings (all of them when sids is None) and wait until their files are closed."""
+    with REC_LOCK:
+        recs = [RECS.pop(sid) for sid in list(RECS) if sids is None or sid in sids]
+    for rec in recs:
+        rec.stop()
+    if wait:
+        for rec in recs:
+            rec.wait()
+
+
+def rec_state():
+    with REC_LOCK:
+        return {sid: {'since': int(rec.since), 'file': rec.path, 'error': rec.error, 'done': rec.done}
+                for sid, rec in RECS.items()}
+
+
+@atexit.register
+def rec_stop_all():
+    rec_stop()
+
+
 # ---------------------------------------------------------------- the local web server
 class Handler(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.0'
@@ -1466,6 +1986,11 @@ class Handler(BaseHTTPRequestHandler):
         elif u.path == '/api/stream':
             query = parse_qs(u.query)
             self.stream(query.get('id', [''])[0], full=query.get('full', [''])[0] == '1')
+        elif u.path == '/api/levels':
+            ids = [i for i in parse_qs(u.query).get('ids', [''])[0].split(',') if i]
+            self.send_json({'levels': audio_levels(ids), 'recording': rec_state()})
+        elif u.path == '/api/audio':
+            self.audio(parse_qs(u.query).get('id', [''])[0])
         elif u.path == '/api/ptz':
             code, reply = ptz_command(parse_qs(u.query).get('id', [''])[0], {'op': 'status'})
             self.send_json(reply, code)
@@ -1532,6 +2057,37 @@ class Handler(BaseHTTPRequestHandler):
                 elif not req.get('on') and key in STORE.data['dismissed']:
                     STORE.data['dismissed'].remove(key)
                 STORE.save()
+        elif path == '/api/record':
+            on = bool(req.get('on'))
+            if req.get('all'):
+                with STORE.lock:
+                    ids = [s['id'] for s in STORE.data['sources'] if s['kind'] in NET_KINDS and not s['hidden']]
+            else:
+                ids = [text('id')]
+            if on:
+                errors = [e for e in (rec_start(i) for i in ids) if e]
+                if errors:
+                    extra['error'] = errors[0]
+            else:
+                rec_stop(None if req.get('all') else ids)
+        elif path == '/api/settings':
+            if isinstance(req.get('subnets'), str):
+                nets, error = parse_subnets(req['subnets'][:400])
+                if error:
+                    extra['error'] = error
+                else:
+                    with STORE.lock:
+                        STORE.data['subnets'] = nets
+                        STORE.save()
+                    SCAN['at'] = 0.0           # the next scan must not reuse the last one
+            if isinstance(req.get('recordDir'), str) and 'error' not in extra:
+                folder, error = check_record_dir(req['recordDir'][:500])
+                if error:
+                    extra['error'] = error
+                else:
+                    with STORE.lock:
+                        STORE.data['recordDir'] = folder
+                        STORE.save()
         elif path == '/api/autostart':
             try:
                 extra['autostart'] = set_autostart(bool(req.get('on')))
@@ -1551,6 +2107,38 @@ class Handler(BaseHTTPRequestHandler):
         if src['kind'] == 'rtsp':
             return self.mjpeg(with_login(src['url']))
         self.send_error(400, 'this source plays in the browser directly')
+
+    def audio(self, sid):
+        """A source's sound as raw float samples, for the page to play. Ends when the page stops reading."""
+        tap = audio_tap(sid)
+        if not tap:
+            return self.send_error(404, 'no sound from this source')
+        q = queue.Queue(100)
+        with tap.lock:
+            tap.listeners.add(q)
+        try:
+            deadline = time.time() + 6
+            while tap.rate is None and tap.ended is None and time.time() < deadline:
+                time.sleep(0.1)
+            if tap.rate is None:
+                return self.send_error(502, 'no sound from this source')
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/octet-stream')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('X-Audio-Rate', str(tap.rate))
+            self.send_header('X-Audio-Channels', str(tap.channels))
+            self.send_header('X-Audio-Gain', '%g' % tap.gain)
+            self.end_headers()
+            while True:
+                data = q.get(timeout=5)
+                if data is None:
+                    break
+                self.wfile.write(data)
+        except (queue.Empty, BrokenPipeError, ConnectionResetError, OSError, ValueError):
+            pass
+        finally:
+            with tap.lock:
+                tap.listeners.discard(q)
 
     def start_stream(self):
         self.send_response(200)
@@ -1731,6 +2319,7 @@ def serve(open_browser=True):
     if hasattr(signal, 'SIGHUP') and signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:    # not under nohup
         signal.signal(signal.SIGHUP, exit_on_signal)          # and when its terminal is closed
     threading.Thread(target=ptz_watchdog, daemon=True).start()
+    threading.Thread(target=housekeeping, daemon=True).start()
     if open_browser:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
     try:

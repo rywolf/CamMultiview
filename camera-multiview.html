@@ -156,6 +156,27 @@
   .umd button.ptz-btn { font-size: 10px; font-weight: 700; letter-spacing: .06em; }
   .umd button[aria-pressed="true"] { background: var(--live); color: #04140c; }
   .tile.is-ptz { border-color: var(--live); box-shadow: 0 0 0 1px var(--live); }
+  .umd button.rec-btn[aria-pressed="true"] { background: var(--bad); color: #fff; }
+  .rec-time { flex: none; color: var(--bad); font: 700 11px ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+  .rec-time:empty { display: none; }
+  .meter {
+    position: absolute;
+    right: 3px; top: 4px; bottom: 30px;
+    width: 5px;
+    background: rgba(0, 0, 0, .6);
+    border-radius: 2px;
+    overflow: hidden;
+    pointer-events: none;
+  }
+  .meter[hidden] { display: none; }
+  .meter i {
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(to top, var(--live) 0 70%, #ffd58a 70% 90%, var(--bad) 90%);
+    clip-path: inset(100% 0 0 0);
+  }
+  #rec-all[aria-pressed="true"] { background: var(--bad); color: #fff; border-color: transparent; }
+  #av-settings[hidden], #rec-all[hidden] { display: none; }
   #ptz {
     position: absolute;
     right: 4px; bottom: 28px;
@@ -257,6 +278,7 @@
   <span id="status" role="status"></span>
   <span class="spacer"></span>
   <span id="clock"></span>
+  <button id="rec-all" title="Record every network and NDI camera on the wall" aria-pressed="false" hidden>Record all</button>
   <button id="find" title="Everything that was found, and what is hidden">Sources</button>
   <button id="add" title="Add a stream by typing its address">Add by address</button>
   <button id="full" title="Fullscreen (F)">Fullscreen</button>
@@ -302,6 +324,19 @@
   <h2>Sources</h2>
   <p class="hint" id="scan-status"></p>
   <div id="scan-list"></div>
+  <div id="av-settings" hidden>
+    <label>Also search these networks
+      <input id="s-nets" placeholder="10.0.100.0/24, 10.0.197.0/24" autocomplete="off" spellcheck="false">
+    </label>
+    <label>Save recordings to
+      <input id="s-dir" autocomplete="off" spellcheck="false">
+    </label>
+    <p class="error" id="s-error" role="alert"></p>
+    <label class="check">
+      <input type="checkbox" id="s-meters">
+      Show audio level meters
+    </label>
+  </div>
   <label class="check" id="auto-row" hidden>
     <input type="checkbox" id="auto">
     Start Multiview when I log in, and add it to my apps menu
@@ -411,6 +446,7 @@
 
   function removeTile(t) {
     if (ptzSel === t) selectPtz(null);
+    if (listen && listen.id === t.id) stopListen();
     t.clear();
     t.el.remove();
     const i = tiles.indexOf(t);
@@ -656,7 +692,9 @@
   /* Make the wall match the list: one tile per shown source, one per device that still needs a login. */
   function applyState(st) {
     if (!st || !Array.isArray(st.sources)) return;
-    state = { sources: st.sources, devices: st.devices || [], subnets: st.subnets || [], scanned: !!st.scanned };
+    state = { sources: st.sources, devices: st.devices || [], subnets: st.subnets || [], scanned: !!st.scanned,
+              extraSubnets: st.extraSubnets || [], recordDir: st.recordDir || '' };
+    if (st.recording) recording = st.recording;
     const want = new Map();
     for (const s of state.sources) if (!s.hidden) want.set(s.id, { src: s });
     for (const d of state.devices) if (d.status === 'login' && !d.dismissed) want.set('dev:' + d.ip, { dev: d });
@@ -675,6 +713,7 @@
       : 'Cameras plugged into this computer appear here once you allow camera access.';
     layout();
     renderPanel();
+    paintRec();
   }
 
   /* ---------- network sources ---------- */
@@ -969,6 +1008,20 @@
     t.nameEl.classList.add('can-edit');
     t.nameEl.title = 'Double-click to rename';
     t.nameEl.addEventListener('dblclick', e => { e.stopPropagation(); editName(t); });
+    if (avTile(t)) {
+      const time = document.createElement('span');
+      time.className = 'rec-time';
+      t.umd.appendChild(time);
+      t.recTime = time;
+      t.audBtn = tileButton(t, 'AUD', 'Listen to this camera', () => toggleListen(t));
+      t.recBtn = tileButton(t, 'REC', 'Record this camera', () => toggleRec(t));
+      t.recBtn.classList.add('rec-btn');
+      t.meter = document.createElement('div');
+      t.meter.className = 'meter';
+      t.meter.hidden = true;
+      t.meter.appendChild(document.createElement('i'));
+      t.el.appendChild(t.meter);
+    }
     closeButton(t, t.src.auto ? 'Hide this source' : 'Remove this source',
       () => {
         if (ptzSel === t) selectPtz(null);   // stop it while the helper still knows the source
@@ -1268,6 +1321,182 @@
     }
   });
 
+  /* ---------- sound and recording (network and NDI cameras, through the helper) ---------- */
+  const hasAv = () => !!(helper && helper.version >= 4);
+  let metersOn = true;
+  try { metersOn = localStorage.getItem('multiview.meters') !== '0'; } catch {}
+  let recording = {};          // source id -> { since, file, error, done }
+  let listen = null;           // { id, ctl, ctx }: the one camera being listened to
+  const toldErrors = new Set();
+
+  function avTile(t) { return hasAv() && !!t.src && (t.src.kind === 'ndi' || t.src.kind === 'rtsp'); }
+  function tileButton(t, text, label, onClick) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'ptz-btn';
+    b.textContent = text;
+    b.title = label;
+    b.setAttribute('aria-label', label + ': ' + t.name);
+    b.setAttribute('aria-pressed', 'false');
+    b.addEventListener('click', e => { e.stopPropagation(); onClick(); });
+    b.addEventListener('dblclick', e => e.stopPropagation());
+    t.umd.appendChild(b);
+    return b;
+  }
+
+  const isRec = id => !!(recording[id] && !recording[id].done);
+  function clockText(sec) {
+    const p = n => String(n).padStart(2, '0');
+    sec = Math.max(0, Math.floor(sec));
+    return (sec >= 3600 ? Math.floor(sec / 3600) + ':' : '') + p(Math.floor(sec / 60) % 60) + ':' + p(sec % 60);
+  }
+  function paintRec() {
+    let active = 0, able = 0;
+    for (const t of tiles) {
+      if (!t.recBtn) continue;
+      able++;
+      const r = recording[t.id], on = isRec(t.id);
+      if (on) active++;
+      t.recBtn.setAttribute('aria-pressed', String(on));
+      t.recBtn.title = on ? 'Stop recording' : 'Record this camera';
+      t.recTime.textContent = on ? '\u25cf ' + clockText(Date.now() / 1000 - r.since) : '';
+      if (r && r.error && !toldErrors.has(t.id + ':' + r.since)) {
+        toldErrors.add(t.id + ':' + r.since);
+        status(t.name + ': ' + r.error);
+      }
+    }
+    const all = $('#rec-all');
+    all.hidden = !able;
+    all.setAttribute('aria-pressed', String(active > 0));
+    all.textContent = active ? 'Stop recording (' + active + ')' : 'Record all';
+  }
+  async function setRec(body) {
+    try {
+      const st = await call('api/record', body, 120000);
+      applyState(st);
+      if (st.error) status(st.error);
+      else if (!body.on) status('Saved in ' + state.recordDir + '.');
+    } catch {
+      status('The Multiview helper did not answer.');
+    }
+  }
+  function toggleRec(t) {
+    /* A recording that ended by itself is cleared by the first click. */
+    setRec({ id: t.id, on: !recording[t.id] });
+  }
+  $('#rec-all').addEventListener('click', () => setRec({ all: true, on: !Object.keys(recording).some(isRec) }));
+
+  function paintListen() {
+    for (const t of tiles) if (t.audBtn) t.audBtn.setAttribute('aria-pressed', String(!!listen && listen.id === t.id));
+  }
+  function stopListen() {
+    if (!listen) return;
+    const l = listen;
+    listen = null;
+    l.ctl.abort();
+    l.ctx.close().catch(() => {});
+    paintListen();
+  }
+  /* One camera at a time, so two are never mixed by accident. The helper sends plain samples, played as they arrive. */
+  async function toggleListen(t) {
+    const same = listen && listen.id === t.id;
+    stopListen();
+    if (same) return;
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const ctl = new AbortController();
+    const me = listen = { id: t.id, ctl, ctx };
+    paintListen();
+    try {
+      const r = await fetch('api/audio?id=' + encodeURIComponent(t.id), { signal: ctl.signal, cache: 'no-store' });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const rate = +r.headers.get('X-Audio-Rate') || 48000, ch = +r.headers.get('X-Audio-Channels') || 1;
+      const gain = ctx.createGain();
+      gain.gain.value = +r.headers.get('X-Audio-Gain') || 1;
+      gain.connect(ctx.destination);
+      const reader = r.body.getReader(), frame = 4 * ch;
+      let rest = new Uint8Array(0), next = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        let buf = value;
+        if (rest.length) {
+          buf = new Uint8Array(rest.length + value.length);
+          buf.set(rest);
+          buf.set(value, rest.length);
+        }
+        const n = Math.floor(buf.length / frame);
+        rest = buf.slice(n * frame);
+        if (!n) continue;
+        const samples = new Float32Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + n * frame));
+        const now = ctx.currentTime;
+        if (next < now + 0.02) next = now + 0.12;     // starting, or fell behind: build a small cushion again
+        if (next > now + 1) continue;                 // far ahead (the tab was asleep): skip to stay current
+        const ab = ctx.createBuffer(ch, n, rate);
+        for (let c = 0; c < ch; c++) {
+          const d = ab.getChannelData(c);
+          for (let i = 0; i < n; i++) d[i] = samples[i * ch + c];
+        }
+        const node = ctx.createBufferSource();
+        node.buffer = ab;
+        node.connect(gain);
+        node.start(next);
+        next += ab.duration;
+      }
+    } catch {}
+    if (listen === me) {
+      stopListen();
+      status('No sound from ' + t.name + '.');
+    }
+  }
+
+  /* Levels for the meters and the state of recordings come from one small request, asked a few times a second. */
+  function paintMeter(t, level) {
+    if (!t.meter) return;
+    if (level == null || !metersOn) { t.meter.hidden = true; t.meterVal = 0; return; }
+    const db = level > 0 ? 20 * Math.log10(level) : -100;
+    const val = Math.max(Math.min(1, Math.max(0, (db + 60) / 60)), (t.meterVal || 0) - 0.07);
+    t.meterVal = val;
+    t.meter.hidden = false;
+    t.meter.firstChild.style.clipPath = 'inset(' + ((1 - val) * 100).toFixed(1) + '% 0 0 0)';
+    t.meter.title = db > -100 ? db.toFixed(0) + ' dB' : 'silent';
+  }
+  async function pollAv() {
+    let wait = 1500;
+    if (hasAv() && !document.hidden) {
+      const shown = metersOn ? tiles.filter(t => t.meter && !t.el.hidden && t.el.classList.contains('is-live')) : [];
+      try {
+        const r = await call('api/levels' + (shown.length ? '?ids=' + shown.map(t => encodeURIComponent(t.id)).join(',') : ''), null, 4000);
+        recording = r.recording || {};
+        for (const t of tiles) paintMeter(t, shown.includes(t) ? r.levels[t.id] : null);
+        paintRec();
+        if (shown.length) wait = 200;
+      } catch {}
+    }
+    setTimeout(pollAv, wait);
+  }
+
+  async function saveSettings(body) {
+    $('#s-error').textContent = '';
+    try {
+      const st = await call('api/settings', body, 10000);
+      applyState(st);
+      if (st.error) $('#s-error').textContent = st.error;
+      return !st.error;
+    } catch {
+      $('#s-error').textContent = 'The Multiview helper did not answer.';
+      return false;
+    }
+  }
+  $('#s-nets').addEventListener('change', async e => {
+    if (await saveSettings({ subnets: e.target.value })) scanNet();
+  });
+  $('#s-dir').addEventListener('change', e => saveSettings({ recordDir: e.target.value }));
+  $('#s-meters').addEventListener('change', e => {
+    metersOn = e.target.checked;
+    try { localStorage.setItem('multiview.meters', metersOn ? '1' : '0'); } catch {}
+    if (!metersOn) tiles.forEach(t => paintMeter(t, null));
+  });
+
   /* ---------- looking for cameras on the network ---------- */
   let scanBusy = false;
   async function scanNet(quiet) {
@@ -1344,6 +1573,10 @@
     scanStatus.textContent = text;
     $('#scan-again').disabled = scanBusy;
     $('#auto-row').hidden = !(helper && helper.canAutostart);
+    $('#av-settings').hidden = !hasAv();
+    if (document.activeElement !== $('#s-nets')) $('#s-nets').value = (state.extraSubnets || []).join(', ');
+    if (document.activeElement !== $('#s-dir')) $('#s-dir').value = state.recordDir || '';
+    $('#s-meters').checked = metersOn;
     $('#auto').checked = !!(helper && helper.autostart);
   }
   $('#find').addEventListener('click', () => { scanDlg.showModal(); renderPanel(); });
@@ -1432,6 +1665,7 @@
     }
     layout();
     scanLocal(false);
+    pollAv();
   })();
 })();
 </script>
