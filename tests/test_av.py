@@ -83,7 +83,7 @@ class TapTest(unittest.TestCase):
         self.assertIsNone(tap.take_level())
         tap.feed(48000, 2, b'x', 2.0)
         tap.feed(48000, 2, b'y', 5.0)
-        self.assertAlmostEqual(tap.take_level(), 0.5)
+        self.assertAlmostEqual(tap.take_level(), 5.0 * m.NDI_GAIN)
         self.assertEqual(tap.take_level(), 0.0)
 
     def test_slow_listener_does_not_block(self):
@@ -129,6 +129,7 @@ class RecordTest(unittest.TestCase):
         class Fake:
             def __init__(self, src, path):
                 self.src, self.path, self.done, self.error, self.since = src, path, False, None, 0
+                self.via = 'ndi'
                 self.stopped = False
             def stop(self):
                 self.stopped = True
@@ -149,6 +150,30 @@ class RecordTest(unittest.TestCase):
         m.rec_stop(['n'])
         self.assertTrue(first.stopped)
         self.assertEqual(m.rec_state(), {})
+
+
+class DeepSearchTest(unittest.TestCase):
+    def test_no_hosts_asks_nobody(self):
+        self.assertEqual(m.deep_discover([]), ([], []))
+
+    def test_direct_stream_takes_first_path_with_video(self):
+        asked = []
+
+        def describe(url, user, password, timeout=4.0):
+            asked.append(url)
+            if url.endswith('/stream1'):
+                return 500, ''
+            return 200, 'v=0\r\nm=video 0 RTP/AVP 96\r\n'
+        url = m.ndi_direct_stream('CAM', describe=describe, address=lambda n: '10.9.8.7:5961')
+        self.assertEqual(url, 'rtsp://10.9.8.7:554/stream2')
+        self.assertEqual(asked, ['rtsp://10.9.8.7:554/stream1', 'rtsp://10.9.8.7:554/stream2'])
+
+    def test_direct_stream_none_when_locked_silent_or_unknown(self):
+        addr = lambda n: '10.9.8.7:5961'
+        self.assertIsNone(m.ndi_direct_stream('CAM', describe=lambda *a, **k: (401, ''), address=addr))
+        self.assertIsNone(m.ndi_direct_stream('CAM', describe=lambda *a, **k: (None, ''), address=addr))
+        self.assertIsNone(m.ndi_direct_stream('CAM', describe=lambda *a, **k: (404, ''), address=addr))
+        self.assertIsNone(m.ndi_direct_stream('CAM', describe=lambda *a, **k: (200, 'm=video'), address=lambda n: None))
 
 
 if __name__ == '__main__':

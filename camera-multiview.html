@@ -325,11 +325,18 @@
   <p class="hint" id="scan-status"></p>
   <div id="scan-list"></div>
   <div id="av-settings" hidden>
-    <label>Also search these networks
-      <input id="s-nets" placeholder="10.0.100.0/24, 10.0.197.0/24" autocomplete="off" spellcheck="false">
+    <label>Video network
+      <input id="s-nets" placeholder="10.0.100.0/24, 10.0.197.0/24" autocomplete="off" spellcheck="false"
+             title="Networks where cameras live. Every address on them is asked directly, so NDI, ONVIF and RTSP devices are found even when their announcements do not reach this computer.">
     </label>
     <label>Save recordings to
       <input id="s-dir" autocomplete="off" spellcheck="false">
+    </label>
+    <label>Record NDI cameras from
+      <select id="s-recndi">
+        <option value="stream">the camera's own stream when it has one (smooth)</option>
+        <option value="ndi">NDI at full size (can be choppy at 4K)</option>
+      </select>
     </label>
     <p class="error" id="s-error" role="alert"></p>
     <label class="check">
@@ -693,7 +700,8 @@
   function applyState(st) {
     if (!st || !Array.isArray(st.sources)) return;
     state = { sources: st.sources, devices: st.devices || [], subnets: st.subnets || [], scanned: !!st.scanned,
-              extraSubnets: st.extraSubnets || [], recordDir: st.recordDir || '' };
+              extraSubnets: st.extraSubnets || [], recordDir: st.recordDir || '',
+              recordNdi: st.recordNdi || 'stream' };
     if (st.recording) recording = st.recording;
     const want = new Map();
     for (const s of state.sources) if (!s.hidden) want.set(s.id, { src: s });
@@ -1359,6 +1367,7 @@
       if (on) active++;
       t.recBtn.setAttribute('aria-pressed', String(on));
       t.recBtn.title = on ? 'Stop recording' : 'Record this camera';
+      t.recTime.title = !on ? '' : r.via === 'stream' ? "Recording the camera's own stream" : 'Recording the NDI picture at full size';
       t.recTime.textContent = on ? '\u25cf ' + clockText(Date.now() / 1000 - r.since) : '';
       if (r && r.error && !toldErrors.has(t.id + ':' + r.since)) {
         toldErrors.add(t.id + ':' + r.since);
@@ -1491,6 +1500,7 @@
     if (await saveSettings({ subnets: e.target.value })) scanNet();
   });
   $('#s-dir').addEventListener('change', e => saveSettings({ recordDir: e.target.value }));
+  $('#s-recndi').addEventListener('change', e => saveSettings({ recordNdi: e.target.value }));
   $('#s-meters').addEventListener('change', e => {
     metersOn = e.target.checked;
     try { localStorage.setItem('multiview.meters', metersOn ? '1' : '0'); } catch {}
@@ -1577,6 +1587,7 @@
     if (document.activeElement !== $('#s-nets')) $('#s-nets').value = (state.extraSubnets || []).join(', ');
     if (document.activeElement !== $('#s-dir')) $('#s-dir').value = state.recordDir || '';
     $('#s-meters').checked = metersOn;
+    $('#s-recndi').value = state.recordNdi || 'stream';
     $('#auto').checked = !!(helper && helper.autostart);
   }
   $('#find').addEventListener('click', () => { scanDlg.showModal(); renderPanel(); });

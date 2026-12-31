@@ -317,6 +317,69 @@ def mdns_discover(ifaces, wait=3.0):
     return rows
 
 
+def mdns_ask(ip, name=None, wait=0.7):
+    """Ask one device directly what it announces. With a name, return that NDI source's ip:port at once (or None)."""
+    rows = []
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+    except OSError:
+        return None if name else rows
+    try:
+        s.sendto(dns_query(list(SERVICES)), (ip, 5353))
+        end = time.time() + wait
+        while True:
+            left = end - time.time()
+            if left <= 0 or not select.select([s], [], [], left)[0]:
+                break
+            data, addr = s.recvfrom(65535)
+            found = parse_mdns(data, addr[0])
+            rows += found
+            for row in found:
+                if name and row['kind'] == 'ndi' and row['name'] == name and ':' in row['address']:
+                    return row['address']
+    except OSError:
+        pass
+    finally:
+        s.close()
+    return None if name else rows
+
+
+def deep_discover(hosts, wait=2.5):
+    """Ask every address of a video network directly, for devices whose announcements do not reach this computer.
+    Returns (onvif rows, NDI and RTSP rows)."""
+    if not hosts:
+        return [], []
+    socks = []
+    try:
+        for _ in range(2):
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+            s.bind(('', 0))
+            socks.append(s)
+        query, probe = dns_query(list(SERVICES)), PROBE.format(id=uuid.uuid4()).encode()
+        for i, h in enumerate(hosts):
+            for s, msg, port in ((socks[0], query, 5353), (socks[1], probe, 3702)):
+                try:
+                    s.sendto(msg, (h, port))
+                except OSError:
+                    pass
+            if i % 64 == 63:
+                time.sleep(0.01)       # a burst this size would otherwise be dropped on the way out
+    except OSError:
+        pass
+    wanted = set(hosts)
+    onvif, rows = {}, []
+    for data, addr in collect(socks, wait):
+        if addr[0] not in wanted:
+            continue
+        if addr[1] == 5353:
+            rows += parse_mdns(data, addr[0])
+        else:
+            row = parse_onvif(data.decode('utf-8', 'replace'), addr[0])
+            if row:
+                onvif.setdefault(row['ip'], row)
+    return list(onvif.values()), rows
+
+
 # ---------------------------------------------------------------- RTSP port check
 def parse_subnets(text):
     """Extra networks typed by the user, as (['10.0.100.0/24', ...], error text or None)."""
@@ -404,11 +467,15 @@ def merge(onvif, mdns, rtsp):
 def scan(extra=()):
     ifaces = interfaces()
     hosts, nets = scan_hosts(ifaces, extra)
-    with cf.ThreadPoolExecutor(3) as ex:
+    with cf.ThreadPoolExecutor(4) as ex:
         f_onvif = ex.submit(onvif_discover, ifaces)
         f_mdns = ex.submit(mdns_discover, ifaces)
         f_rtsp = ex.submit(rtsp_scan, hosts)
-        rows = merge(f_onvif.result(), f_mdns.result(), f_rtsp.result())
+        f_deep = ex.submit(deep_discover, scan_hosts([], extra)[0])
+        deep_onvif, deep_rows = f_deep.result()
+        heard = {o['ip'] for o in f_onvif.result()}
+        rows = merge(f_onvif.result() + [o for o in deep_onvif if o['ip'] not in heard],
+                     f_mdns.result() + deep_rows, f_rtsp.result())
     return {'local': local_devices(), 'network': rows, 'subnets': nets,
             'ffmpeg': bool(shutil.which('ffmpeg'))}
 
@@ -907,7 +974,8 @@ class Store:
     def __init__(self, path):
         self.path = path
         self.lock = threading.RLock()
-        self.data = {'sources': [], 'logins': {}, 'dismissed': [], 'known': {}, 'subnets': [], 'recordDir': ''}
+        self.data = {'sources': [], 'logins': {}, 'dismissed': [], 'known': {}, 'subnets': [], 'recordDir': '',
+                     'ndiHosts': {}, 'recordNdi': 'stream'}
         try:
             with open(path) as f:
                 saved = json.load(f)
@@ -993,13 +1061,19 @@ def adopt(dev, streams):
 
 def auto_add(res):
     """After a scan: add everything that can be shown without asking the user anything."""
-    added, todo = [], []
+    added, todo, changed = [], [], False
     with STORE.lock:
         hosts = {url_host(s['url']) for s in STORE.data['sources']}
+        ndi_ips = {r['ip'] for r in res['network'] if r['kind'] == 'ndi'}
         for r in res['network']:
             if r['kind'] == 'ndi':
+                if STORE.data['ndiHosts'].get(r['name']) != r['ip']:
+                    STORE.data['ndiHosts'][r['name']] = r['ip']
+                    changed = True
                 if add_source(r['name'], 'ndi:' + r['name'], 'ndi', auto=True):
                     added.append(r['name'])
+            elif r['ip'] in ndi_ips:
+                pass                   # the same camera is already on the wall over NDI
             elif (r['ip'] not in STORE.data['known'] and r['ip'] not in hosts and r['ip'] not in ANON_TRIED
                   and 'dev:' + r['ip'] not in STORE.data['dismissed']):
                 todo.append(r)
@@ -1010,8 +1084,9 @@ def auto_add(res):
             ANON_TRIED[r['ip']] = _ or 'ok'
             if streams:
                 added += adopt(r, streams)
-    if added:
+    if added or changed:
         STORE.save()
+    if added:
         log('Added: ' + ', '.join(added))
     return added
 
@@ -1049,8 +1124,9 @@ def state(extra=None):
         logins = set(STORE.data['logins'])
     res = SCAN['result'] or {}
     devices = []
+    ndi_ips = {r['ip'] for r in res.get('network', []) if r['kind'] == 'ndi'}
     for r in res.get('network', []):
-        if r['kind'] == 'ndi':
+        if r['kind'] == 'ndi' or r['ip'] in ndi_ips:    # an NDI camera's other streams are not listed a second time
             continue
         cams = sum(1 for s in sources if url_host(s['url']) == r['ip'])
         devices.append({'ip': r['ip'], 'name': r['name'], 'kind': r['kind'], 'cameras': cams,
@@ -1060,9 +1136,11 @@ def state(extra=None):
                         'dismissed': ('dev:' + r['ip']) in dismissed})
     with STORE.lock:
         extra_nets = list(STORE.data['subnets'])
+        record_ndi = STORE.data['recordNdi']
     out = {'sources': sources, 'devices': devices, 'subnets': res.get('subnets', []),
            'scanned': SCAN['result'] is not None, 'scanning': SCAN['busy'],
-           'extraSubnets': extra_nets, 'recordDir': record_dir(), 'recording': rec_state()}
+           'extraSubnets': extra_nets, 'recordDir': record_dir(), 'recordNdi': record_ndi,
+           'recording': rec_state()}
     out.update(extra or {})
     return out
 
@@ -1202,11 +1280,38 @@ def ndi_lib():
 def ndi_address(name):
     """Current ip:port of an NDI source, looked up fresh because the port changes when the sender restarts."""
     try:
+        with STORE.lock:
+            ip = STORE.data['ndiHosts'].get(name)
+        if ip:                         # asking the camera itself is quick, and works across networks
+            addr = mdns_ask(ip, name)
+            if addr:
+                return addr
         for row in mdns_discover(interfaces(), wait=1.2):
             if row['kind'] == 'ndi' and row['name'] == name and ':' in row['address']:
                 return row['address']
     except Exception:
         pass
+    return None
+
+
+NDI_STREAM_PATHS = ('/stream1', '/stream2', '/live', '/media/video1', '/')
+
+
+def ndi_direct_stream(name, describe=None, address=None):
+    """The RTSP address of the camera behind an NDI source, when it also offers its own stream. None otherwise.
+    Recording that stream costs almost nothing here and keeps every frame; decoding 4K NDI does not."""
+    addr = (address or ndi_address)(name)
+    if not addr:
+        return None
+    base = 'rtsp://%s:554' % addr.rsplit(':', 1)[0]
+    with STORE.lock:
+        login = STORE.data['logins'].get(url_host(base + '/')) or {}
+    for path in NDI_STREAM_PATHS:
+        status, sdp = (describe or rtsp_describe)(base + path, login.get('user'), login.get('password'), timeout=2.0)
+        if status is None or status == 401:
+            return None
+        if status == 200 and 'm=video' in sdp:
+            return base + path
     return None
 
 
@@ -1450,7 +1555,7 @@ class NDIAudioFrame(ctypes.Structure):
 
 NDI_FRAME_AUDIO = 2
 NDI_BANDWIDTH_AUDIO_ONLY = 10
-NDI_GAIN = 0.1         # NDI sound keeps 20 dB of headroom: full scale is 10.0, not 1.0
+NDI_GAIN = 1.0         # measured: these cameras send NDI sound at the same level as their own stream (full scale 1.0)
 AUDIO_IDLE = 5.0       # a tap nobody has asked about for this long is closed
 AUDIO_RETRY = 20.0     # a source whose sound could not be opened is left alone for this long
 NET_KINDS = ('rtsp', 'ndi')
@@ -1737,6 +1842,7 @@ class Recording:
         self.since = time.time()
         self.error = None
         self.done = False
+        self.via = 'stream' if src['kind'] == 'rtsp' else 'ndi'
         self.stopping = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
@@ -1747,9 +1853,20 @@ class Recording:
             if not ffmpeg:
                 raise RuntimeError('ffmpeg is not installed.')
             if self.src['kind'] == 'ndi':
-                self._ndi(ffmpeg)
+                with STORE.lock:
+                    prefer = STORE.data['recordNdi'] != 'ndi'
+                direct = ndi_direct_stream(ndi_name(self.src)) if prefer else None
+                if direct:
+                    self.via = 'stream'
+                    try:
+                        self._rtsp(ffmpeg, direct)
+                    except RuntimeError:
+                        direct = None          # the stream gave nothing after all: use NDI
+                if not direct and not self.stopping.is_set():
+                    self.via = 'ndi'
+                    self._ndi(ffmpeg)
             else:
-                self._rtsp(ffmpeg)
+                self._rtsp(ffmpeg, self.src['url'])
             if not self.stopping.is_set():
                 self.error = 'The camera stopped sending, so the recording ended.'
         except Exception as e:
@@ -1771,10 +1888,10 @@ class Recording:
             proc.wait()
         PROCS.discard(proc)
 
-    def _rtsp(self, ffmpeg):
+    def _rtsp(self, ffmpeg, url):
         """The camera's own stream, copied as it is: no quality is lost and little work is done."""
         proc = spawn([ffmpeg, '-nostdin', '-loglevel', 'error', '-y', '-rtsp_transport', 'tcp',
-                      '-i', with_login(self.src['url']), '-map', '0:v:0', '-map', '0:a?', '-c', 'copy',
+                      '-i', with_login(url), '-map', '0:v:0', '-map', '0:a?', '-c', 'copy',
                       '-f', 'matroska', self.path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL)
         try:
@@ -1782,7 +1899,7 @@ class Recording:
                 pass
         finally:
             self._finish(proc, interrupt=True)
-        if not self.stopping.is_set() and not os.path.exists(self.path):
+        if not self.stopping.is_set() and not (os.path.exists(self.path) and os.path.getsize(self.path)):
             raise RuntimeError('No video from this camera, so nothing was recorded.')
 
     def _ndi(self, ffmpeg):
@@ -1921,7 +2038,8 @@ def rec_stop(sids=None, wait=True):
 
 def rec_state():
     with REC_LOCK:
-        return {sid: {'since': int(rec.since), 'file': rec.path, 'error': rec.error, 'done': rec.done}
+        return {sid: {'since': int(rec.since), 'file': rec.path, 'error': rec.error, 'done': rec.done,
+                      'via': rec.via}
                 for sid, rec in RECS.items()}
 
 
@@ -2080,6 +2198,10 @@ class Handler(BaseHTTPRequestHandler):
                         STORE.data['subnets'] = nets
                         STORE.save()
                     SCAN['at'] = 0.0           # the next scan must not reuse the last one
+            if req.get('recordNdi') in ('stream', 'ndi'):
+                with STORE.lock:
+                    STORE.data['recordNdi'] = req['recordNdi']
+                    STORE.save()
             if isinstance(req.get('recordDir'), str) and 'error' not in extra:
                 folder, error = check_record_dir(req['recordDir'][:500])
                 if error:
